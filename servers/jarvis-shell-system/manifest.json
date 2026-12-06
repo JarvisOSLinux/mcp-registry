@@ -47,7 +47,7 @@
   "source": {
     "type": "git",
     "url": "https://github.com/JarvisOSLinux/mcp-registry.git",
-    "rev": "e02e8d711d349f81471df38095bf037e07a05468",
+    "rev": "73a0bb471f4ea2839709868b6f810c3a93c6f505",
     "path": "servers/jarvis-shell-system"
   },
   "setupScript": "setup.sh",
