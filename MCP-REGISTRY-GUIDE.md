@@ -437,7 +437,7 @@ named job.
 | Tool | Role |
 |------|------|
 | `run_job` | Starts `command` under a real PTY as the named job and **blocks** until the job exits, streaming the job's output to the server's stderr while it waits. Returns the transcript, exit code, and job name. Declared `blocking: true` with `suggestedRemindAfter: 30`. |
-| `send_input` | Writes `text` verbatim to the running job's terminal (the caller supplies any trailing newline) and returns immediately. Called from a *later, separate* tool call, while `run_job` is still parked. |
+| `send_input` | Types `text` into the running job's terminal and presses Enter after it (`enter: false` sends it alone, for a key a program reads without Enter; text already ending in a newline gets no second one), and returns immediately. Called from a *later, separate* tool call, while `run_job` is still parked. |
 | `read_output` | The job's output so far plus its running/exited state, with optional `tail` / `offset` windows and `output_offset` / `output_length` / `total_length` so a long log can be walked. |
 | `kill_job` | SIGTERM then SIGKILL to the job's whole process group, which also unblocks the pending `run_job`. |
 

@@ -252,6 +252,64 @@ def interactive_tests(env, root):
 
 
 # ---------------------------------------------------------------------------
+# send_input presses Enter after the text unless told not to
+# ---------------------------------------------------------------------------
+
+def enter_tests(env):
+    """A model answered pacman's "[Y/n]" with "y" alone, and the y sat in the
+    line buffer until a second call sent Enter (Project-JARVIS, 2026-12-05)."""
+    print("  enter")
+    answer_cmd = (
+        shlex.quote(sys.executable)
+        + """ -c 'print("got:" + input("Proceed? [Y/n] "))'"""
+    )
+    for i, (args, sent, said) in enumerate(
+        [
+            ({"text": "y"}, 2, "y alone gets Enter"),
+            ({"text": "y\n"}, 2, "text ending in a newline gets no second one"),
+            ({"text": "y", "enter": True}, 2, "enter true is the default"),
+        ]
+    ):
+        job = f"yn{i}"
+        first = Server(env)
+        first.initialize()
+        first.send_call(2, "run_job", {"command": answer_cmd, "job": job})
+        check(wait_until(lambda: b"Proceed?" in bytes(first.stderr_buf)), f"{job}: prompt up")
+        second = Server(env)
+        second.initialize()
+        is_err, payload = second.call(1, "send_input", {"job": job, **args})
+        second.close()
+        check(not is_err and payload.get("delivered_bytes") == sent, f"send_input: {said}")
+        check("Enter pressed" in payload.get("result", ""), f"{job}: the result says Enter was pressed")
+        msg = first.wait(2)
+        transcript = json.loads(msg["result"]["content"][0]["text"]).get("transcript", "")
+        check("got:y" in transcript, f"{job}: the program read the answer")
+        first.close()
+
+    print("  enter_false")
+    key_cmd = (
+        shlex.quote(sys.executable)
+        + """ -c 'import sys,tty; tty.setcbreak(0); print("key? ", end="", flush=True); print("got:" + sys.stdin.read(1))'"""
+    )
+    first = Server(env)
+    first.initialize()
+    first.send_call(2, "run_job", {"command": key_cmd, "job": "onekey"})
+    check(wait_until(lambda: b"key?" in bytes(first.stderr_buf)), "onekey: prompt up")
+    second = Server(env)
+    second.initialize()
+    is_err, payload = second.call(1, "send_input", {"job": "onekey", "text": "q", "enter": False})
+    check(not is_err and payload.get("delivered_bytes") == 1, "enter false sends the text alone")
+    check("without Enter" in payload.get("result", ""), "the result says no Enter was pressed")
+    is_err, payload = second.call(2, "send_input", {"job": "onekey", "text": "q", "enter": "no"})
+    check(is_err and "true or false" in payload.get("error", ""), "a non-boolean enter is refused")
+    second.close()
+    msg = first.wait(2)
+    transcript = json.loads(msg["result"]["content"][0]["text"]).get("transcript", "")
+    check("got:q" in transcript, "onekey: the program read the single key")
+    first.close()
+
+
+# ---------------------------------------------------------------------------
 # 3b: exit codes propagate; a finished name can be reused
 # ---------------------------------------------------------------------------
 
@@ -1307,6 +1365,7 @@ def main():
     env.pop("SUDO_ASKPASS", None)
     try:
         interactive_tests(env, root)
+        enter_tests(env)
         exit_code_tests(env)
         kill_tests(env, root)
         validation_tests(env)
