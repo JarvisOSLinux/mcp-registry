@@ -133,6 +133,22 @@ def unit_tests():
         )
 
 
+    # #123: a timeout never cuts a package transaction off mid-hook.
+    for mod in (user, system):
+        ts = mod._timeout_seconds
+        check(ts({"timeout": 30, "command": "sleep", "args": ["60"]}) == 30.0,
+              "a timeout still applies to an ordinary command")
+        check(ts({"timeout": 300, "script": "pacman -Syu --noconfirm"}) is None,
+              "no timeout on a script running pacman")
+        check(ts({"timeout": 300, "command": "/usr/bin/apt-get", "args": ["upgrade"]}) is None,
+              "no timeout on a command running apt-get")
+        check(ts({"timeout": 300, "command": "sh", "args": ["-c", "yay -S foo"]}) is None,
+              "no timeout on a package manager inside sh -c")
+        check(ts({"timeout": 30, "command": "grep", "args": ["pacman.conf", "x"]}) == 30.0,
+              "a file named after one is not a package manager")
+        check(ts({"command": "pacman"}) is None, "no timeout given, none applied")
+
+
 # ---------------------------------------------------------------------------
 # Half 2: the real servers over JSON-RPC
 # ---------------------------------------------------------------------------

@@ -335,15 +335,30 @@ def _detect_unanswered_prompt(tail_text: str) -> dict | None:
     return None
 
 
+# A package transaction is never cut off on a clock: a timeout killed only
+# /bin/sh, and pacman, orphaned, died at its next write, mid-hook (#123).
+_PACKAGE_MANAGER = re.compile(
+    r"(?<![\w.-])(?:pacman|yay|paru|pamac|apt|apt-get|aptitude|dnf|yum|zypper"
+    r"|flatpak|snap)(?![\w.-])"
+)
+
+
 def _timeout_seconds(arguments: dict):
     """Seconds before the command is killed, or None for no timeout.
 
     Long-running commands are not killed here on a default timer: dispatch's
     REMIND/wait/kill keeps JARVIS informed and in control instead. A timeout is
-    applied only when the caller explicitly sets a positive one.
+    applied only when the caller explicitly sets a positive one, and never to
+    a command that runs a package manager.
     """
     t = arguments.get("timeout")
-    return float(t) if t else None
+    if not t:
+        return None
+    said = [arguments.get("command"), arguments.get("script")]
+    said += arguments.get("args") or []
+    if _PACKAGE_MANAGER.search(" ".join(str(s) for s in said if s)):
+        return None
+    return float(t)
 
 
 def _home() -> str:
