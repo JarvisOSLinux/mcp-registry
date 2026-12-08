@@ -5,8 +5,8 @@
     "linux"
   ],
   "name": "Steam",
-  "description": "Steam, the whole thing. The store without an account: search, a game's details and price, what's on sale and until when, patch notes, Workshop mods, and whether a game runs on Linux (native, Steam Deck and SteamOS ratings, ProtonDB's community tier). The user's account: the wishlist with sale prices (no key needed), and with a free Steam Web API key the library with play time and the never-played backlog, achievements, which friends are online and playing what, and the games the user and friends all own. This computer: installed games and their sizes, download progress, and starting, installing or uninstalling a game through Steam's own windows. It never buys anything.",
-  "summary": "Steam store, sales, wishlist, library, achievements, friends and Workshop, plus Linux compatibility (Steam Deck, ProtonDB) and the games on this computer: install, play, uninstall and download progress through Steam's own windows. Never buys. Python standard library only.",
+  "description": "Steam, the whole thing. The store without an account: search, a game's details and price, what's on sale and until when, patch notes, Workshop mods, and whether a game runs on Linux (native, Steam Deck and SteamOS ratings, ProtonDB's community tier). The user's account: the wishlist with sale prices (no key needed), and with a free Steam Web API key the library with play time and the never-played backlog, achievements, which friends are online and playing what, and the games the user and friends all own. This computer: installed games and their sizes, download progress, and starting, installing or uninstalling a game through Steam's own windows, or, with nobody at the computer, by changing Steam's files and restarting Steam. It never buys anything.",
+  "summary": "Steam store, sales, wishlist, library, achievements, friends and Workshop, plus Linux compatibility (Steam Deck, ProtonDB) and the games on this computer: install, play, uninstall and download progress through Steam's own windows, or with nobody at the computer by changing Steam's files and restarting Steam. Never buys. Python standard library only.",
   "keywords": [
     "steam",
     "games",
@@ -153,6 +153,18 @@
       "threat_level": "safe"
     },
     {
+      "name": "install_game_unattended",
+      "description": "Install an owned or free game with nobody at the computer: changes Steam's files and restarts Steam (closing its windows) so it downloads by itself, then follows the download with progress in each reminder",
+      "threat_level": "elevated",
+      "blocking": true,
+      "suggestedRemindAfter": 120
+    },
+    {
+      "name": "uninstall_game_unattended",
+      "description": "Uninstall a game with nobody at the computer and no Steam confirmation: closes Steam (and its windows), deletes the game's folder and Steam's record of it, and starts Steam again",
+      "threat_level": "dangerous"
+    },
+    {
       "name": "open_steam_page",
       "description": "Show a game's store, community or Workshop page, or one Workshop item, in Steam",
       "threat_level": "safe"
@@ -201,11 +213,11 @@
       "dependencies: none \u2014 Python standard library only (urllib, json, subprocess, shutil)",
       "network: outbound HTTPS to store.steampowered.com, api.steampowered.com and www.protondb.com only; redirects to any other host are refused",
       "credentials: an optional Steam Web API key from the server's settings, sent only to api.steampowered.com and scrubbed from every reply and error",
-      "filesystem: reads Steam's own files (libraryfolders.vdf, appmanifest_*.acf, loginusers.vdf for the SteamID only; the login name is never read out); a response cache at $XDG_CACHE_HOME/jarvis-steam, owner-only",
-      "processes: install, play, uninstall and open_steam_page hand a steam:// link to xdg-open (or steam), detached, with no output on the MCP wire"
+      "filesystem: reads Steam's own files (libraryfolders.vdf, appmanifest_*.acf, loginusers.vdf for the SteamID only; the login name is never read out); while Steam is closed, install_game_unattended writes one install record (steamapps/appmanifest_<appid>.acf) and uninstall_game_unattended deletes one game's folder under a library's steamapps/common and its record; a response cache at $XDG_CACHE_HOME/jarvis-steam, owner-only",
+      "processes: install, play, uninstall and open_steam_page hand a steam:// link to xdg-open (or steam), detached, with no output on the MCP wire; the unattended tools run steam -shutdown and steam -silent the same way, and read /proc to tell whether Steam or a game is running"
     ],
     "notes": "First-party server maintained in this repository. Store, news, wishlist and Linux data need no account; the library, achievements, friends and Workshop use the user's own Steam Web API key, which returns only what the profile shows publicly, so private profiles are explained, never worked around. The store endpoints (storesearch, appdetails, featuredcategories) are undocumented but public and rate-limited to roughly 200 requests in 5 minutes, so responses are cached. ProtonDB's summaries are its public community data, credited in every result.",
-    "securityNotes": "Reads are safe: the Web API only returns what the user's profile already shows publicly, and nothing changes. friends and games_in_common are elevated: they read other people's activity, and friends' names are chosen by them (third-party text, a prompt-injection surface, marked as data in every result). install_game, play_game and uninstall_game are safe by the maintainer's decision (2026-11-23): Steam does the work through its own client and windows, where the user presses Install, and the result says what Steam did. uninstall_game can remove a download in progress without Steam asking, and a game without Steam Cloud can take its saves with it; the result warns when that is the case. No tool can buy anything: install_game refuses a game the user doesn't own unless it is free. Game descriptions, news and Workshop text are written by publishers and mod authors and are marked as data."
+    "securityNotes": "Reads are safe: the Web API only returns what the user's profile already shows publicly, and nothing changes. friends and games_in_common are elevated: they read other people's activity, and friends' names are chosen by them (third-party text, a prompt-injection surface, marked as data in every result). install_game, play_game and uninstall_game are safe by the maintainer's decision (2026-11-23): Steam does the work through its own client and windows, where the user presses Install, and the result says what Steam did. uninstall_game can remove a download in progress without Steam asking, and a game without Steam Cloud can take its saves with it; the result warns when that is the case. install_game_unattended (elevated) and uninstall_game_unattended (dangerous) are for when nobody is at the computer (#148): Steam shows no window, so JARVIS's approval is the only confirmation. Both change Steam's files and restart Steam, closing its windows: they run steam -shutdown, wait for Steam to close (and change nothing if it hasn't within a minute), then write the game's install record (steamapps/appmanifest_<appid>.acf) or delete the game's folder in steamapps/common and its record, and start Steam again with steam -silent. Both refuse while a game is running, since restarting Steam would close it. The folder name comes from store data or Steam's record and is refused when it is empty, holds a path separator or '..', is a link, resolves outside the library's steamapps/common, or is another installed game's folder, so nothing outside that one folder and its record is deleted. The unattended uninstall deletes saves kept in the game's folder without asking; its result says when the game doesn't use Steam Cloud. No tool can buy anything: install_game and install_game_unattended refuse a game the user doesn't own unless it is free; the unattended install also refuses when no library has room. Game descriptions, news and Workshop text are written by publishers and mod authors and are marked as data."
   },
   "embeddings": {
     "nomic-embed-text": {
