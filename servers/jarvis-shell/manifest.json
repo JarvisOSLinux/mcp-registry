@@ -45,7 +45,7 @@
   "source": {
     "type": "git",
     "url": "https://github.com/JarvisOSLinux/mcp-registry.git",
-    "rev": "e02e8d711d349f81471df38095bf037e07a05468",
+    "rev": "73a0bb471f4ea2839709868b6f810c3a93c6f505",
     "path": "servers/jarvis-shell"
   },
   "setupScript": "setup.sh",
@@ -74,7 +74,7 @@
     },
     {
       "name": "send_input",
-      "description": "Send text verbatim to a running job's terminal (the caller supplies the trailing newline). Returns immediately with a delivery confirmation. Send only what the job's output actually asked for.",
+      "description": "Type text into a running job's terminal and press Enter after it, as a person answers a prompt (enter: false sends the text alone, for a key read without Enter). Returns immediately with a delivery confirmation. Send only what the job's output actually asked for.",
       "threat_level": "dangerous"
     },
     {

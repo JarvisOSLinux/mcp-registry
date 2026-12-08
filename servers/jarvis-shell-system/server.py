@@ -166,8 +166,10 @@ TOOLS = [
         "description": (
             "Deliver input to a running job started by run_job (call this "
             "from a separate task — the run_job call itself stays blocked). "
-            "The text is written verbatim to the job's terminal: include the "
-            "trailing newline yourself when the command expects Enter. "
+            "The text is typed into the job's terminal and Enter is pressed "
+            "after it, as a person answers a prompt: send \"y\" for a [Y/n]. "
+            "Set enter to false only for a key the program reads by itself, "
+            "without Enter. "
             "Returns immediately with a delivery confirmation; the effect "
             "shows up in the job's output (read_output, or the blocked "
             "run_job's stderr stream). Send only what the job's output "
@@ -182,7 +184,11 @@ TOOLS = [
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to write verbatim to the job's terminal (caller supplies any trailing newline)",
+                    "description": "What to type, e.g. \"y\". Enter follows unless enter is false; text that already ends in a newline gets no second one.",
+                },
+                "enter": {
+                    "type": "boolean",
+                    "description": "Press Enter after the text (default true). false sends the text alone, for a key a program reads without Enter.",
                 },
             },
             "required": ["job", "text"],
@@ -1306,10 +1312,18 @@ def _call_send_input(arguments: dict) -> dict:
     text = arguments.get("text")
     if not isinstance(text, str) or not text:
         return _job_error(
-            "send_input requires a non-empty 'text' string (include the "
-            "trailing newline yourself when the command expects Enter)",
+            "send_input requires a non-empty 'text' string (to press Enter "
+            'alone, send "\\n")',
             job,
         )
+    enter = arguments.get("enter", True)
+    if not isinstance(enter, bool):
+        return _job_error("send_input's 'enter' must be true or false", job)
+    # A model answering "[Y/n]" sends "y" as a person would type it; the y
+    # alone sat in pacman's line buffer until a second call sent Enter
+    # (Project-JARVIS, 2026-12-05).
+    if enter and not text.endswith(("\n", "\r")):
+        text += "\n"
     try:
         root = _ensure_jobs_root()
     except (OSError, RuntimeError) as exc:
@@ -1350,9 +1364,14 @@ def _call_send_input(arguments: dict) -> dict:
             "job": job,
             "delivered_bytes": len(payload),
             "result": (
-                "Input delivered verbatim to the job's terminal; the effect "
-                "shows up in the job's output (read_output, or the blocked "
-                "run_job's stderr stream)"
+                "Typed into the job's terminal"
+                + (
+                    " and Enter pressed"
+                    if text.endswith(("\n", "\r"))
+                    else " without Enter"
+                )
+                + "; the effect shows up in the job's output (read_output, or "
+                "the blocked run_job's stderr stream)"
             ),
         },
     )
