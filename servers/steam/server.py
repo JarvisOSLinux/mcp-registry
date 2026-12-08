@@ -13,10 +13,13 @@ The store, your library and your friends, and the games on this computer:
   publicly, so a private profile is explained, never worked around.
 - This computer: installed games and their sizes, download progress, and
   launching, installing or uninstalling a game through Steam's own windows.
+  With nobody at the computer, installing or uninstalling instead changes
+  Steam's own files while Steam is closed, and starts it again (#148).
 
 It never buys anything: no tool can spend money. Installing opens Steam's
 install window (the user picks the drive and presses Install), and
 uninstalling opens Steam's own confirmation, so Steam asks as well as JARVIS.
+The unattended tools have no Steam window, so JARVIS's approval is the only one.
 
 Uses only the Python standard library, like the weather server. Every request
 goes to store.steampowered.com, api.steampowered.com or www.protondb.com, and
@@ -52,6 +55,7 @@ API_KEY = os.environ.get("STEAM_API_KEY", "").strip()
 STEAM_ID_SETTING = os.environ.get("STEAM_ID", "").strip()
 COUNTRY_SETTING = os.environ.get("STEAM_COUNTRY", "").strip()
 STEAM_PATH_SETTING = os.environ.get("STEAM_PATH", "").strip()
+PROC = pathlib.Path("/proc")
 
 NO_KEY = (
     "This needs a Steam Web API key. Get one free at "
@@ -86,6 +90,8 @@ STATE_VALIDATING = 131072
 STATE_DOWNLOADING = 1048576
 STATE_STAGING = 2097152
 STATE_COMMITTING = 4194304
+# What the unattended install writes: "update required", Steam's usual 1026.
+STATE_UNATTENDED = STATE_UPDATE_REQUIRED | STATE_UPDATE_STARTED
 
 DECK_CATEGORIES = {0: "unknown", 1: "unsupported", 2: "playable", 3: "verified"}
 STEAMOS_CATEGORIES = {0: "unknown", 1: "unsupported", 2: "compatible", 3: "verified"}
@@ -465,6 +471,8 @@ def _installed() -> tuple[pathlib.Path | None, list[dict], list[dict]]:
                 "library": str(library),
                 "is_tool": bool(_TOOL_NAMES.match(name)),
                 "_flags": flags,
+                "_installdir": str(_ci(state, "installdir") or ""),
+                "_manifest": manifest,
                 "_to_download": to_download,
                 "_downloaded": downloaded,
             }
@@ -647,15 +655,38 @@ def _game_args(args: dict) -> tuple[int, str, str]:
 def _steam_running() -> bool:
     pid_file = pathlib.Path.home() / ".steam" / "steam.pid"
     try:
-        pid = int(pid_file.read_text().strip())
+        if (PROC / str(int(pid_file.read_text().strip()))).exists():
+            return True
     except (OSError, ValueError):
-        return False
-    return pathlib.Path(f"/proc/{pid}").exists()
+        pass
+    # A Snap or Flatpak Steam keeps steam.pid in its own home, so look for the
+    # client itself too; an ended child's (zombie's) cmdline is empty.
+    for cmdline in PROC.glob("[0-9]*/cmdline"):
+        try:
+            if os.path.basename(cmdline.read_bytes().split(b"\0", 1)[0]) == b"steam":
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _detached(command: list[str]) -> None:
+    """Start a command detached: the child must not inherit this process's
+    stdout (the MCP wire) or die when dmcp ends the call, nor this server's
+    settings: Steam, and every game it starts, would get the Web API key."""
+    subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        env={k: v for k, v in os.environ.items() if k not in ("STEAM_API_KEY", "STEAM_ID", "STEAM_COUNTRY", "STEAM_PATH")},
+    )
 
 
 def _launch(url: str) -> None:
-    """Hand a steam:// link to Steam, detached: the child must not inherit this
-    process's stdout (the MCP wire) or die when dmcp ends the call."""
+    """Hand a steam:// link to Steam, detached."""
     if sys.platform == "win32":
         os.startfile(url)  # type: ignore[attr-defined]
         return
@@ -667,14 +698,7 @@ def _launch(url: str) -> None:
         command = ["steam", url]
     else:
         raise SteamError("Steam is not installed here (no xdg-open or steam command to hand the link to).")
-    subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
+    _detached(command)
 
 
 def _open_in_steam(url: str) -> str | None:
@@ -1259,12 +1283,9 @@ def tool_downloads(args: dict) -> dict:
     }
 
 
-def tool_install_game(args: dict) -> dict:
-    appid, matched, how = _game_args(args)
-    _, apps, libraries = _installed()
-    local = next((a for a in apps if a["appid"] == appid), None)
-    if local and local["status"] == "installed":
-        return {"appid": appid, "name": local["name"], "message": "Already installed.", "on_this_computer": _public(local)}
+def _install_check(appid: int, matched: str) -> tuple[str, float | None, list[str], dict | None]:
+    """(name, GB Steam's requirements ask for, notes, refusal) for installing a
+    game; the refusal is set for a paid game the user doesn't own: no tool buys."""
     data = _app_details(appid)
     name = data.get("name") or matched
     notes = []
@@ -1273,16 +1294,16 @@ def tool_install_game(args: dict) -> dict:
         try:
             library = _owned_games(_my_steam_id())
             if library is None:
-                notes.append("Your game details are private, so ownership wasn't checked; Steam's window will say.")
+                notes.append("Your game details are private, so ownership wasn't checked; Steam won't install it if it isn't yours.")
             else:
                 owned = any(int(g.get("appid", 0)) == appid for g in library)
         except SteamError as exc:
             notes.append(f"Couldn't check ownership: {exc}")
     else:
-        notes.append("No STEAM_API_KEY, so ownership wasn't checked; Steam's window will say if it isn't yours.")
+        notes.append("No STEAM_API_KEY, so ownership wasn't checked; Steam won't install it if it isn't yours.")
     if owned is False and not data.get("is_free"):
         price = (data.get("price_overview") or {}).get("final_formatted") or "not for sale"
-        return {
+        return name, None, notes, {
             "appid": appid,
             "name": name,
             "installed": False,
@@ -1300,6 +1321,18 @@ def tool_install_game(args: dict) -> dict:
                 number = float(found.group(1).replace(",", ""))
                 storage = number if found.group(2).upper() == "GB" else number / 1000
                 break
+    return name, storage, notes, None
+
+
+def tool_install_game(args: dict) -> dict:
+    appid, matched, how = _game_args(args)
+    _, apps, libraries = _installed()
+    local = next((a for a in apps if a["appid"] == appid), None)
+    if local and local["status"] == "installed":
+        return {"appid": appid, "name": local["name"], "message": "Already installed.", "on_this_computer": _public(local)}
+    name, storage, notes, refusal = _install_check(appid, matched)
+    if refusal:
+        return refusal
     if storage and libraries and all((lib["free_gb"] or 0) < storage for lib in libraries):
         notes.append(f"Steam's requirements say about {storage:g} GB; no Steam library has that much free.")
     note = _open_in_steam(f"steam://install/{appid}")
@@ -1333,24 +1366,34 @@ def _progress(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def _follow_install(appid: int, name: str) -> dict:
+def _follow_install(appid: int, name: str, unattended: bool = False) -> dict:
     opened = time.monotonic()
     began = None
     last_bytes, last_change, last_report = -1, opened, 0.0
-    _progress(f"{name}: Steam's install window is open; waiting for Install to be pressed.")
+    if unattended:
+        _progress(f"{name}: Steam is starting in the background; waiting for it to begin the download.")
+    else:
+        _progress(f"{name}: Steam's install window is open; waiting for Install to be pressed.")
     while True:
         _, apps, _ = _installed()
         local = next((a for a in apps if a["appid"] == appid and a["status"] != "not installed"), None)
+        # The record the unattended install wrote stays as written until Steam takes it up.
+        if unattended and began is None and local and local["_flags"] == STATE_UNATTENDED and not local["_downloaded"]:
+            local = None
         now = time.monotonic()
         if local is None:
             if began is not None:
                 return {"installed": False, "outcome": "cancelled",
                         "message": f"The download of {name} was cancelled and Steam removed it."}
             if now - opened >= INSTALL_START_WAIT:
-                return {"installed": False, "outcome": "not started",
-                        "message": (f"Steam's install window for {name} is open, but nothing started within "
-                                    f"{round(INSTALL_START_WAIT / 60)} minutes. Press Install there; downloads "
-                                    "shows the progress after that.")}
+                minutes = round(INSTALL_START_WAIT / 60)
+                if unattended:
+                    message = (f"Steam has not begun downloading {name} within {minutes} minutes. It may be "
+                               "holding it for its scheduled auto-update hours; downloads shows when it starts.")
+                else:
+                    message = (f"Steam's install window for {name} is open, but nothing started within "
+                               f"{minutes} minutes. Press Install there; downloads shows the progress after that.")
+                return {"installed": False, "outcome": "not started", "message": message}
         else:
             if began is None:
                 began = now
@@ -1386,22 +1429,26 @@ def tool_play_game(args: dict) -> dict:
     return {"appid": appid, "name": local["name"], "message": f"Starting {local['name']}.", "notes": [note] if note else []}
 
 
+def _saves_notes(appid: int, deleted: bool = False) -> list[str]:
+    try:
+        features = [c.get("description", "") for c in _app_details(appid).get("categories") or []]
+    except SteamError:
+        return ["Couldn't check whether its saves are in Steam Cloud."]
+    if any("steam cloud" in f.lower() for f in features):
+        return []
+    return [
+        "This game doesn't use Steam Cloud, so saves kept in its install folder "
+        + ("may have been deleted with it." if deleted else "may be deleted with it. Back them up first if they matter.")
+    ]
+
+
 def tool_uninstall_game(args: dict) -> dict:
     appid, matched, how = _game_args(args)
     _, apps, _ = _installed()
     local = next((a for a in apps if a["appid"] == appid), None)
     if not local or local["status"] == "not installed":
         raise SteamError(f"{matched or appid} is not installed here.")
-    notes = []
-    try:
-        features = [c.get("description", "") for c in _app_details(appid).get("categories") or []]
-        if not any("steam cloud" in f.lower() for f in features):
-            notes.append(
-                "This game doesn't use Steam Cloud, so saves kept in its install folder may be "
-                "deleted with it. Back them up first if they matter."
-            )
-    except SteamError:
-        notes.append("Couldn't check whether its saves are in Steam Cloud.")
+    notes = _saves_notes(appid)
     note = _open_in_steam(f"steam://uninstall/{appid}")
     if note:
         notes.append(note)
@@ -1443,6 +1490,182 @@ def _gone_within(appid: int, seconds: float) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.5)
+
+
+# Installing and uninstalling with nobody at the computer (#148): Steam's
+# windows wait for a person, so these change Steam's own files while it is
+# closed and then start it again. Valve documents none of this.
+STEAM_CLOSE_WAIT = 60.0
+STEAM_CLOSE_POLL = 0.5
+
+
+def _running_game() -> int | None:
+    """The app id of a game Steam started that still runs: on Linux Steam starts
+    every game under its reaper, as `reaper SteamLaunch AppId=<id> -- ...`."""
+    for cmdline in PROC.glob("[0-9]*/cmdline"):
+        try:
+            args = cmdline.read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"SteamLaunch" in args:
+            for arg in args:
+                if arg.startswith(b"AppId=") and arg[6:].isdigit():
+                    return int(arg[6:])
+    return None
+
+
+def _restart_steam(change, *, start: bool) -> bool:
+    """Close Steam, run `change` on its files, then start Steam again in the
+    background (also when it wasn't running, if `start`). Returns whether Steam
+    was running. Steam may write its records back while it runs, so they are
+    changed only once it has closed."""
+    if not sys.platform.startswith("linux"):
+        raise SteamError("This works only on Linux, where JARVIS can tell when Steam has closed.")
+    steam = shutil.which("steam")
+    if not steam:
+        raise SteamError("This needs the steam command, and there is none on this computer.")
+    game = _running_game()
+    if game:
+        name = next((a["name"] for a in _installed()[1] if a["appid"] == game), f"App {game}")
+        raise SteamError(f"{name} is running, and restarting Steam would close it. Nothing was changed; ask again once it has ended.")
+    running = _steam_running()
+    if running:
+        _detached([steam, "-shutdown"])
+        deadline = time.monotonic() + STEAM_CLOSE_WAIT
+        while _steam_running():
+            if time.monotonic() >= deadline:
+                raise SteamError(
+                    f"Steam was asked to close but was still running after {STEAM_CLOSE_WAIT:g} seconds, so "
+                    "nothing was changed. If it closes later, it stays closed until started again."
+                )
+            time.sleep(STEAM_CLOSE_POLL)
+    try:
+        change()
+    finally:
+        if running or start:
+            _detached([steam, "-silent"])
+    return running
+
+
+def _game_folder(library: pathlib.Path, installdir: str, appid: int, apps: list[dict]) -> pathlib.Path:
+    """The game's folder in the library's steamapps/common. The name comes from
+    store data or Steam's record, so anything that could lead elsewhere is refused."""
+    common = library / "steamapps" / "common"
+    folder = common / installdir
+    if (
+        installdir.strip() in ("", ".", "..")
+        or any(c in installdir for c in "/\\\0")
+        or folder.is_symlink()
+        or folder.resolve().parent != common.resolve()
+    ):
+        raise SteamError(f"Refusing the game folder {installdir!r}: it is empty, a link, or leads outside {common}. Nothing was changed.")
+    other = next((a["name"] for a in apps if a["appid"] != appid and a["library"] == str(library)
+                  and a["_installdir"].casefold() == installdir.casefold()), None)
+    if other:
+        raise SteamError(f"The folder {folder} belongs to {other} as well. Nothing was changed.")
+    return folder
+
+
+def tool_install_game_unattended(args: dict) -> dict:
+    appid, matched, how = _game_args(args)
+    root, apps, libraries = _installed()
+    if root is None:
+        raise SteamError("Steam is not installed on this computer.")
+    local = next((a for a in apps if a["appid"] == appid), None)
+    if local:
+        message = "Already installed." if local["status"] == "installed" else (
+            f"Steam already has {local['name']} on this computer ({local['status']}); downloads shows it.")
+        return {"appid": appid, "name": local["name"], "message": message, "on_this_computer": _public(local)}
+    name, storage, notes, refusal = _install_check(appid, matched)
+    if refusal:
+        return refusal
+    wanted = str(args.get("library") or "").strip()
+    choices = [lib for lib in libraries if not wanted or lib["path"] == os.path.realpath(os.path.expanduser(wanted))]
+    if not choices:
+        raise SteamError(f"{wanted!r} is not one of the Steam libraries here: {', '.join(lib['path'] for lib in libraries)}."
+                         if wanted else "Steam has no library folder on this computer.")
+    best = max(choices, key=lambda lib: lib["free_gb"] or 0)
+    if storage is None:
+        notes.append("The store doesn't say how much space it needs, so free space wasn't checked.")
+    elif (best["free_gb"] or 0) < storage:
+        where = f"{best['path']} has {best['free_gb']} GB free" if wanted else (
+            f"no Steam library has that much free (the most is {best['free_gb']} GB)")
+        raise SteamError(f"{name} needs about {storage:g} GB, and {where}. Nothing was changed.")
+    library = pathlib.Path(best["path"])
+    installdir = re.sub(r"\s+", " ", re.sub(r"[^\w .,'&()+!-]", "", name)).strip(" .") or str(appid)
+    _game_folder(library, installdir, appid, apps)
+    record = library / "steamapps" / f"appmanifest_{appid}.acf"
+    fields = {
+        "appid": appid,
+        "Universe": 1,
+        "name": re.sub(r'["\\\x00-\x1f\x7f]', "", name),
+        "installdir": installdir,
+        "StateFlags": STATE_UNATTENDED,
+    }
+
+    def write() -> None:
+        try:
+            with open(record, "x", encoding="utf-8") as handle:
+                handle.write('"AppState"\n{\n' + "".join(f'\t"{k}"\t\t"{v}"\n' for k, v in fields.items()) + "}\n")
+        except FileExistsError:
+            raise SteamError(f"Steam already has a record of {name} in {library}. Nothing was changed.") from None
+        except OSError as exc:
+            record.unlink(missing_ok=True)  # A partial record would make the next install think Steam has it.
+            raise SteamError(f"Could not write Steam's record of {name} ({exc}). Nothing was changed.") from None
+
+    restarted = _restart_steam(write, start=True)
+    result = {
+        "appid": appid,
+        "name": name,
+        "found_by": how,
+        "library": str(library),
+        "installdir": installdir,
+        "storage_needed_gb": storage,
+        "restarted_steam": restarted,
+        "notes": notes,
+    }
+    result.update(_follow_install(appid, name, unattended=True))
+    return result
+
+
+def tool_uninstall_game_unattended(args: dict) -> dict:
+    appid, matched, how = _game_args(args)
+    _, apps, _ = _installed()
+    local = next((a for a in apps if a["appid"] == appid), None)
+    if not local or local["status"] == "not installed":
+        raise SteamError(f"{matched or appid} is not installed here.")
+    name, library, installdir = local["name"], pathlib.Path(local["library"]), local["_installdir"]
+    # Nothing asks after JARVIS's approval, so a near match ("Hades" for Hades II) is not enough.
+    query = str(args.get("game"))
+    # _norm drops every non-Latin letter, so such names are compared as written.
+    same = _norm(name) == _norm(query) if _norm(name) else name.casefold().strip() == query.casefold().strip()
+    if how not in ("app id", "store link") and not same:
+        raise SteamError(f"The closest installed game is {name}. Give its exact name or app id to uninstall it. Nothing was changed.")
+    _game_folder(library, installdir, appid, apps)
+    notes = _saves_notes(appid, deleted=True)
+
+    def delete() -> None:
+        # Checked again: closing Steam can take a minute.
+        folder = _game_folder(library, installdir, appid, _installed()[1])
+        try:
+            if folder.exists():
+                shutil.rmtree(folder)
+            local["_manifest"].unlink(missing_ok=True)
+        except OSError as exc:
+            raise SteamError(f"Could not finish deleting {name} ({exc}); Steam may show it as needing repair.") from None
+
+    restarted = _restart_steam(delete, start=False)
+    return {
+        "appid": appid,
+        "name": name,
+        "uninstalled": True,
+        "freed_gb": local["size_gb"],
+        "library": str(library),
+        "restarted_steam": restarted,
+        "message": f"{name} is uninstalled: its folder and Steam's record of it are deleted."
+        + (" Steam is starting again in the background." if restarted else ""),
+        "notes": notes,
+    }
 
 
 PAGES = {
@@ -1627,6 +1850,40 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {"game": _GAME}, "required": ["game"]},
     },
     {
+        "name": "install_game_unattended",
+        "description": (
+            "Install a game when nobody is at the computer (the user is away, or asks from the phone): "
+            "no Steam window waits for a click. Same ownership rule as install_game, so it never buys. "
+            "Changes Steam's files and restarts Steam: closes Steam (and its windows), writes Steam's "
+            "install record for the game into the named library or the one with the most free space, and "
+            "starts Steam again in the background, which downloads it. Refuses while a game is running and "
+            "when no library has room. Then follows the download like install_game. When the user is at "
+            "the computer, use install_game."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "game": _GAME,
+                "library": {
+                    "type": "string",
+                    "description": "A Steam library folder, as installed_games lists them. Default: the one with the most free space.",
+                },
+            },
+            "required": ["game"],
+        },
+    },
+    {
+        "name": "uninstall_game_unattended",
+        "description": (
+            "Uninstall a game when nobody is at the computer: there is no Steam confirmation. Changes "
+            "Steam's files and restarts Steam: closes Steam (and its windows), deletes the game's folder and "
+            "Steam's record of it, and starts Steam again. Refuses while a game is running. Saves kept in "
+            "the game's folder are deleted with it; the result warns when the game doesn't use Steam Cloud. "
+            "When the user is at the computer, use uninstall_game."
+        ),
+        "inputSchema": {"type": "object", "properties": {"game": _GAME}, "required": ["game"]},
+    },
+    {
         "name": "open_steam_page",
         "description": "Show a game's store, community or Workshop page in Steam, or one Workshop item (to subscribe, buy or read more there).",
         "inputSchema": {
@@ -1657,6 +1914,8 @@ _HANDLERS = {
     "install_game": tool_install_game,
     "play_game": tool_play_game,
     "uninstall_game": tool_uninstall_game,
+    "install_game_unattended": tool_install_game_unattended,
+    "uninstall_game_unattended": tool_uninstall_game_unattended,
     "open_steam_page": tool_open_steam_page,
 }
 

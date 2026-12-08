@@ -26683,7 +26683,7 @@
     "com.github.jarvisoslinux.mcp.steam": {
       "id": "com.github.jarvisoslinux.mcp.steam",
       "name": "Steam",
-      "summary": "Steam store, sales, wishlist, library, achievements, friends and Workshop, plus Linux compatibility (Steam Deck, ProtonDB) and the games on this computer: install, play, uninstall and download progress through Steam's own windows. Never buys. Python standard library only.",
+      "summary": "Steam store, sales, wishlist, library, achievements, friends and Workshop, plus Linux compatibility (Steam Deck, ProtonDB) and the games on this computer: install, play, uninstall and download progress through Steam's own windows, or with nobody at the computer by changing Steam's files and restarting Steam. Never buys. Python standard library only.",
       "title": "Steam",
       "tagline": "Find deals, check a game runs on Linux, see what friends play, and install games.",
       "version": "1.0.0",
@@ -26728,7 +26728,7 @@
       "trustStatus": "community",
       "manifest": "https://raw.githubusercontent.com/JarvisOSLinux/mcp-registry/main/servers/steam/manifest.json",
       "integrity": {
-        "manifestSha256": "1080606edc49a69b3cbee123a71d9f94e857a40ef75402333328f2c0ba618b5e",
+        "manifestSha256": "dea8ea044fbecf39c45d0fe8da3299d7c6df2ac3aafcce492953259f99124ad6",
         "setupScriptSha256": "0a6696f654c79bcc53ae60fb34f9d1a1adc8b2adbf26aaa2a71917804d54ed50",
         "setupScriptWindowsSha256": "5b4a90b98091c2c4740d462670fd37405ad98797125fc7a6d3643e5eaf92a555"
       },

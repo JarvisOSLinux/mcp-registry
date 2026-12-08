@@ -6,9 +6,13 @@ api.steampowered.com URL, so an error that echoes the URL hands it to the
 model; a redirect could carry a request somewhere else; install_game must
 never become a purchase; uninstalling a game without Steam Cloud can take its
 saves; and Steam's own files (libraryfolders.vdf, appmanifest_*.acf,
-loginusers.vdf) hold the login name, which must never be read out. So every
-case runs the real code against a fake Steam (the opener replaced) and a fake
-Steam folder, with steam:// launches captured instead of opened.
+loginusers.vdf) hold the login name, which must never be read out. The
+unattended install and uninstall restart Steam and write or delete in its
+folders, so they must close Steam first and never touch a path outside one
+game's folder. So every case runs the real code against a fake Steam (the
+opener replaced), a fake Steam folder, a fake home (~/.steam/steam.pid) and
+/proc, with steam:// launches captured instead of opened and a stand-in for the
+steam command: the real Steam is never run or touched.
 
 JOBS_SELFTEST_TREE works as it does for selftest_jobs.py: the PR gate runs this
 logic from the base branch while the server under test comes from the PR.
@@ -26,6 +30,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -198,13 +203,28 @@ class FakeSteam:
         raise AssertionError(f"unexpected request {path}")
 
 
-def vdf_app(appid, name, flags, size, to_download=0, downloaded=0, last_played=0):
+def vdf_app(appid, name, flags, size, to_download=0, downloaded=0, last_played=0, installdir=None):
     return (
         '"AppState"\n{\n'
         f'\t"appid"\t\t"{appid}"\n\t"name"\t\t"{name}"\n\t"StateFlags"\t\t"{flags}"\n'
         f'\t"SizeOnDisk"\t\t"{size}"\n\t"BytesToDownload"\t\t"{to_download}"\n'
-        f'\t"BytesDownloaded"\t\t"{downloaded}"\n\t"LastPlayed"\t\t"{last_played}"\n}}\n'
+        f'\t"BytesDownloaded"\t\t"{downloaded}"\n\t"LastPlayed"\t\t"{last_played}"\n'
+        + (f'\t"installdir"\t\t"{installdir}"\n' if installdir is not None else "")
+        + "}\n"
     )
+
+
+class FakeDisk:
+    """The real shutil, with each library's free space (GB) chosen by the test."""
+
+    def __init__(self, free):
+        self.free = free
+
+    def __getattr__(self, name):
+        return getattr(shutil, name)
+
+    def disk_usage(self, path):
+        return shutil._ntuple_diskusage(0, 0, int(self.free.get(str(path), 100) * 1_000_000_000))
 
 
 class Sandbox:
@@ -214,9 +234,26 @@ class Sandbox:
         self.steam_id = steam_id
 
     def __enter__(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="selftest-steam-"))
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="selftest-steam-")).resolve()
         root = self.tmp / "Steam"
         second = self.tmp / "Games"
+        # A fake home and /proc, so ~/.steam/steam.pid and running games are the
+        # test's own; the stand-in steam command is first on PATH.
+        self.saved_env = {k: os.environ.get(k) for k in ("HOME", "PATH")}
+        os.environ["HOME"] = str(self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        (self.bin / "steam").write_text("#!/bin/sh\n# Stand-in for Steam: the self-test never runs the real one.\nexit 1\n")
+        (self.bin / "steam").chmod(0o755)
+        os.environ["PATH"] = f"{self.bin}{os.pathsep}{self.saved_env['PATH'] or ''}"
+        self.pid_file = self.tmp / ".steam" / "steam.pid"
+        self.proc = self.tmp / "proc"
+        self.steam_up()
+        self.ran = []
+        self.commands = []
+        self.closes = True
+        self.on_start = None
+        self.free = {}
         (root / "steamapps").mkdir(parents=True)
         (root / "config").mkdir()
         (second / "steamapps").mkdir(parents=True)
@@ -244,21 +281,77 @@ class Sandbox:
         module.COUNTRY_SETTING = "US"
         module.STEAM_PATH_SETTING = str(root)
         module.CACHE_DIR = None
+        module.PROC = self.proc
+        module.shutil = FakeDisk(self.free)
         module._open = self.fake
-        module._steam_running = lambda: True
         self.launched = []
         module._launch = self.launched.append
+        module._detached = self.stand_in_steam
         module.INSTALL_START_WAIT = 0.3
+        module.INSTALL_STALL = 2.0
         module.INSTALL_POLL = 0.05
         module.INSTALL_REPORT_EVERY = 0.0
         module.UNINSTALL_WATCH_SECONDS = 0.2
+        module.STEAM_CLOSE_WAIT = 2.0
+        module.STEAM_CLOSE_POLL = 0.02
         self.root = root
+        self.second = second
         self.module = module
         return self
 
     def __exit__(self, *exc):
+        for key, value in self.saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         shutil.rmtree(self.tmp, ignore_errors=True)
         return False
+
+    def steam_up(self):
+        self.pid_file.parent.mkdir(exist_ok=True)
+        self.pid_file.write_text("4242\n")
+        (self.proc / "4242").mkdir(parents=True, exist_ok=True)
+        (self.proc / "4242" / "cmdline").write_bytes(b"/home/u/.local/share/Steam/ubuntu12_32/steam\0-silent\0")
+
+    def steam_down(self):
+        self.pid_file.unlink(missing_ok=True)
+        shutil.rmtree(self.proc / "4242")
+
+    def folders(self):
+        """Every path in the sandbox but the fake /proc, bin and ~/.steam (links
+        not followed), with each install record's text."""
+        found = {}
+        for path in self.tmp.rglob("*"):
+            where = path.relative_to(self.tmp).as_posix()
+            if where.split("/")[0] not in ("proc", "bin", ".steam"):
+                found[where] = path.read_text() if path.name.startswith("appmanifest_") else None
+        return found
+
+    def stand_in_steam(self, command):
+        """Stands in for every detached command: Steam closes a moment after
+        -shutdown (unless self.closes is False) and comes back on -silent."""
+        self.commands.append(command)
+        step = command[1] if len(command) == 2 else repr(command)
+        self.ran.append((step, self.folders()))
+        if step == "-shutdown" and self.closes:
+            def close():
+                time.sleep(0.2)
+                self.ran.append(("closed", self.folders()))
+                self.steam_down()
+
+            threading.Thread(target=close, daemon=True).start()
+        elif step == "-silent":
+            self.steam_up()
+            if self.on_start:
+                self.on_start()
+
+    def game_running(self, appid):
+        """A game as Steam runs it on Linux, under its reaper."""
+        (self.proc / "777").mkdir(parents=True, exist_ok=True)
+        (self.proc / "777" / "cmdline").write_bytes(
+            b"/home/u/.local/share/Steam/ubuntu12_32/reaper\0SteamLaunch\0AppId=%d\0--\0/games/x\0" % appid
+        )
 
     def call(self, tool, arguments=None):
         reply = self.module._handle(
@@ -281,9 +374,20 @@ def tools_match_the_manifest():
         "installing, starting and uninstalling through Steam don't ask first",
     )
     check(all(declared.get(t) == "elevated" for t in ("friends", "games_in_common")), "other people's activity asks first")
+    # No Steam window asks for these (#148), so JARVIS does; deleting with none at all is dangerous.
+    check(declared.get("install_game_unattended") == "elevated", "an unattended install asks first")
+    check(declared.get("uninstall_game_unattended") == "dangerous", "an unattended uninstall is dangerous")
     tools = {t["name"]: t for t in json.loads(MANIFEST.read_text())["tools"]}
     check(tools["install_game"].get("blocking") is True and tools["install_game"].get("suggestedRemindAfter"),
           "install_game is blocking, so reminders carry its progress")
+    check(tools["install_game_unattended"].get("blocking") is True
+          and tools["install_game_unattended"].get("suggestedRemindAfter"), "and so is install_game_unattended")
+    said = {t["name"]: t["description"] for t in listed}
+    security = json.loads(MANIFEST.read_text())["trust"]["securityNotes"]
+    check(all("Steam's files" in said[t] and "restarts Steam" in said[t] and "windows" in said[t]
+              for t in ("install_game_unattended", "uninstall_game_unattended")),
+          "the unattended tools say they change Steam's files and restart Steam, closing its windows")
+    check("change Steam's files and restart Steam, closing its windows" in security, "and so do the securityNotes")
     check(not any("buy" in t or "purchase" in t for t in declared), "no tool buys anything")
 
 
@@ -593,6 +697,215 @@ def an_install_is_followed_to_its_end():
               "a download that stops moving ends the call with its progress")
 
 
+DOWNLOADING = 1026 | 1048576
+
+
+def _downloads_after_start(box, appid, name, steps):
+    """Stand in for Steam once started again: it takes up the record the
+    unattended install wrote and moves it through `steps` of (flags, bytes)."""
+
+    def run():
+        for flags, done in steps:
+            time.sleep(0.15)
+            for record in box.tmp.rglob(f"appmanifest_{appid}.acf"):
+                record.write_text(vdf_app(appid, name, flags, done, 2_000_000_000, done))
+
+    box.on_start = lambda: threading.Thread(target=run, daemon=True).start()
+
+
+def _quietly(box, tool, arguments):
+    import contextlib
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        return box.call(tool, arguments)
+
+
+@case
+def an_unattended_install_writes_the_record_while_steam_is_closed():
+    record = "Games/steamapps/appmanifest_200.acf"
+    with Sandbox() as box:
+        box.free.update({str(box.root): 50, str(box.second): 80})
+        _downloads_after_start(box, 200, "Hades", [(1026, 0), (DOWNLOADING, 1_000_000_000), (4, 2_000_000_000)])
+        failed, result, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(not failed and result["outcome"] == "installed" and result["installed"] is True,
+              "the download Steam does by itself is followed to installed")
+        check(result["restarted_steam"] is True and result["library"] == str(box.second),
+              "Steam was restarted, and the library with the most free space was used")
+        steps = [step for step, _ in box.ran]
+        check(steps == ["-shutdown", "closed", "-silent"], f"Steam is shut down, closes, then starts silently ({steps})")
+        check(all(c[0] == str(box.bin / "steam") for c in box.commands), "only the (stand-in) steam command ran")
+        check(len(box.ran) == 3 and record not in box.ran[1][1] and record in box.ran[2][1],
+              "the record is written after Steam closed and before it starts again")
+        state = box.module._parse_vdf(box.ran[2][1].get(record) or "").get("AppState") or {}
+        check(state == {"appid": "200", "Universe": "1", "name": "Hades", "installdir": "Hades", "StateFlags": "1026"},
+              f"the record says: update required for Hades in common/Hades ({state})")
+    with Sandbox() as box:
+        box.steam_down()
+        failed, result, text = _quietly(box, "install_game_unattended", {"game": "Hades", "library": str(box.root)})
+        check(not failed and [step for step, _ in box.ran] == ["-silent"] and result["restarted_steam"] is False,
+              "Steam that wasn't running is just started, after the record is written")
+        check((box.root / "steamapps" / "appmanifest_200.acf").is_file(), "into the library named")
+        check(result.get("outcome") == "not started" and "auto-update" in result.get("message", ""),
+              "a record Steam doesn't take up is reported as not started, not as a download")
+
+
+@case
+def an_unattended_install_refuses_before_changing_anything():
+    with Sandbox() as box:
+        _, result, _ = _quietly(box, "install_game_unattended", {"game": 600})
+        check("can't buy" in result["message"] and not box.ran, "a paid game the user doesn't own is refused")
+        box.game_running(100)
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(failed and "Detroit: Become Human is running" in text and not box.ran,
+              "a running game is named, and Steam is left alone")
+    with Sandbox() as box:
+        box.free.update({str(box.root): 3, str(box.second): 5})
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(failed and "needs about 12 GB" in text and not box.ran, "no library with room is refused")
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades", "library": "/nowhere"})
+        check(failed and "not one of the Steam libraries" in text and not box.ran, "a library Steam doesn't have is refused")
+        _, result, _ = _quietly(box, "install_game_unattended", {"game": "detroit"})
+        check(result["message"] == "Already installed." and not box.ran, "an installed game is left alone")
+    with Sandbox() as box:
+        outside = box.tmp / "outside"
+        outside.mkdir()
+        common = box.root / "steamapps" / "common"
+        common.mkdir()
+        (common / "Hades").symlink_to(outside)
+        box.free.update({str(box.root): 80, str(box.second): 50})
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(failed and "Refusing the game folder" in text and not box.ran
+              and not (box.root / "steamapps" / "appmanifest_200.acf").exists(),
+              "a game folder that links out of the library is refused")
+        box.closes = False
+        box.module.STEAM_CLOSE_WAIT = 0.3
+        (common / "Hades").unlink()
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(failed and "still running" in text and [s for s, _ in box.ran] == ["-shutdown"]
+              and not (box.root / "steamapps" / "appmanifest_200.acf").exists(),
+              "Steam that doesn't close in time: the wait ends, nothing is written")
+    with Sandbox() as box:
+        box.fake.apps[700] = app(700, '../../Evil" "BetaKey" "x', free=True)
+        failed, result, text = _quietly(box, "install_game_unattended", {"game": 700})
+        written = next(box.tmp.rglob("appmanifest_700.acf"), None)
+        state = box.module._parse_vdf(written.read_text() if written else "").get("AppState") or {}
+        check(not failed and state.get("installdir") == "Evil BetaKey x", f"a store name can't leave steamapps/common ({state.get('installdir')!r})")
+        check(set(state) == {"appid", "Universe", "name", "installdir", "StateFlags"}, f"nor add keys to the record ({sorted(state)})")
+
+
+def _uninstall_box(box):
+    """Saveless Game in the second library, with a folder holding a link out."""
+    steamapps = box.second / "steamapps"
+    (steamapps / "appmanifest_500.acf").write_text(vdf_app(500, "Saveless Game", 4, 2_000_000_000, installdir="Saveless Game"))
+    game = steamapps / "common" / "Saveless Game"
+    (game / "sub").mkdir(parents=True)
+    (game / "sub" / "save.dat").write_text("save")
+    outside = box.tmp / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (game / "link").symlink_to(outside)
+    (steamapps / "common" / "Other").mkdir()
+    (steamapps / "common" / "Other" / "keep.txt").write_text("keep")
+    return game, outside
+
+
+@case
+def an_unattended_uninstall_deletes_one_game_folder_and_its_record():
+    with Sandbox() as box:
+        game, outside = _uninstall_box(box)
+        before = box.folders()
+        failed, result, text = _quietly(box, "uninstall_game_unattended", {"game": "Saveless Game"})
+        check(not failed and result["uninstalled"] is True and result["freed_gb"] == 2.0
+              and result["restarted_steam"] is True, "the game is uninstalled and its size reported")
+        steps = [step for step, _ in box.ran]
+        check(steps == ["-shutdown", "closed", "-silent"], f"Steam is shut down, closes, then starts silently ({steps})")
+        check(len(box.ran) == 3 and box.ran[1][1] == before, "nothing is deleted while Steam is still running")
+        folder = "Games/steamapps/common/Saveless Game"
+        gone = {"Games/steamapps/appmanifest_500.acf", folder, f"{folder}/sub", f"{folder}/sub/save.dat", f"{folder}/link"}
+        check(gone <= set(before) and box.folders() == {k: v for k, v in before.items() if k not in gone},
+              "exactly the game's folder and its record are gone, and nothing else changed")
+        check((outside / "keep.txt").is_file() and (box.second / "steamapps" / "common" / "Other" / "keep.txt").is_file(),
+              "a link inside the game folder is not followed, and other folders are kept")
+        check(any("may have been deleted" in n for n in result["notes"]), "saves outside Steam Cloud are named")
+    with Sandbox() as box:
+        _uninstall_box(box)
+        box.steam_down()
+        _, result, _ = _quietly(box, "uninstall_game_unattended", {"game": "Saveless Game"})
+        check(result["restarted_steam"] is False and not box.ran, "Steam that wasn't running is not started")
+    with Sandbox() as box:
+        _uninstall_box(box)
+        box.pid_file.unlink()  # A Snap or Flatpak Steam keeps steam.pid in its own home.
+        _, result, _ = _quietly(box, "uninstall_game_unattended", {"game": 500})
+        check([step for step, _ in box.ran] == ["-shutdown", "closed", "-silent"] and result["restarted_steam"] is True,
+              "a running Steam without ~/.steam/steam.pid is still closed before anything is deleted")
+    with Sandbox() as box:
+        game, _ = _uninstall_box(box)
+        failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": "Saveless"})
+        check(failed and "exact name" in text and not box.ran and game.is_dir(),
+              "a near match to an installed game's name is refused, and nothing is deleted")
+
+
+@case
+def an_unattended_uninstall_needs_the_exact_name_even_when_it_is_not_latin():
+    with Sandbox() as box:
+        steamapps = box.second / "steamapps"
+        (steamapps / "appmanifest_500.acf").unlink()
+        (steamapps / "appmanifest_800.acf").write_text(vdf_app(800, "Мор", 4, 1, installdir="Мор"))
+        (steamapps / "common" / "Мор").mkdir(parents=True)
+        failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": "Тургор"})
+        check(failed and not box.ran and (steamapps / "common" / "Мор").is_dir(),
+              f"a different non-Latin name is not an exact match ({text!r})")
+
+
+@case
+def an_unattended_install_that_cannot_write_leaves_no_record():
+    with Sandbox() as box:
+        real = open
+
+        def full_disk(path, mode="r", *a, **k):
+            handle = real(path, mode, *a, **k)
+            if "appmanifest_200" in str(path):
+                handle.write = lambda _: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            return handle
+
+        box.module.open = full_disk
+        failed, _, text = _quietly(box, "install_game_unattended", {"game": "Hades"})
+        check(failed and "No space" in text and not list(box.tmp.rglob("appmanifest_200.acf")),
+              f"a failed write removes the partial record ({text!r})")
+
+
+@case
+def an_unattended_uninstall_refuses_paths_out_of_the_library():
+    with Sandbox() as box:
+        _, outside = _uninstall_box(box)
+        common = box.root / "steamapps" / "common"
+        common.mkdir()
+        (common / "Detroit").symlink_to(outside)
+        (common / "Kept").mkdir()
+        (common / "Kept" / "keep.txt").write_text("keep")
+        (common / "Linked").symlink_to(common / "Kept")
+        record = box.root / "steamapps" / "appmanifest_100.acf"
+        for installdir, why in (("Detroit", "a game folder that is a link out"), ("Linked", "a link to another folder"),
+                                ("../../outside", "'..'"), (str(outside), "an absolute path"), ("", "an empty folder name")):
+            record.write_text(vdf_app(100, "Detroit: Become Human", 4, 63_000_000_000, installdir=installdir))
+            failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": 100})
+            check(failed and "Refusing the game folder" in text and not box.ran and record.is_file()
+                  and (outside / "keep.txt").is_file() and (common / "Kept" / "keep.txt").is_file(),
+                  f"{why} is refused, and nothing is deleted")
+        (box.second / "steamapps" / "appmanifest_300.acf").write_text(
+            vdf_app(300, "Deep Rock Galactic", 4, 1, installdir="Saveless Game"))
+        failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": "Saveless Game"})
+        check(failed and "belongs to Deep Rock Galactic as well" in text and not box.ran,
+              "a folder another game's record names is not deleted")
+        failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": 600})
+        check(failed and "not installed" in text and not box.ran, "a game that isn't installed is refused")
+    with Sandbox() as box:
+        game, _ = _uninstall_box(box)
+        box.game_running(300)
+        failed, _, text = _quietly(box, "uninstall_game_unattended", {"game": "Saveless Game"})
+        check(failed and "is running" in text and not box.ran and game.is_dir(), "a running game stops the uninstall")
+
+
 @case
 def steam_links_are_handed_off_detached():
     with Sandbox() as box:
@@ -612,6 +925,14 @@ def steam_links_are_handed_off_detached():
             check(seen.get("stdout") is module.subprocess.DEVNULL and seen.get("stdin") is module.subprocess.DEVNULL,
                   "the child gets nothing of the MCP wire")
             check(seen.get("start_new_session") is True, "and outlives the call")
+            os.environ["STEAM_API_KEY"] = "SECRETKEY123"
+            try:
+                module._detached(["/usr/bin/steam", "-silent"])
+            finally:
+                os.environ.pop("STEAM_API_KEY")
+            env = seen.get("env", os.environ | {"STEAM_API_KEY": "SECRETKEY123"})
+            check("STEAM_API_KEY" not in env and env.get("PATH") == os.environ.get("PATH"),
+                  "Steam (and the games it starts) never inherit the Web API key")
 
 
 def main() -> int:

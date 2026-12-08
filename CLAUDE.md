@@ -87,7 +87,10 @@ scripts/
                            named or numbered, splitting, files); honours JOBS_SELFTEST_TREE
   selftest_steam.py        Fake-Steam self-test for the steam server (never buys, key only to
                            api.steampowered.com and scrubbed, redirects pinned, every library
-                           folder read, login name never read out, steam:// links detached);
+                           folder read, login name never read out, steam:// links detached
+                           without the key; unattended install/uninstall against a stand-in steam
+                           command: refusals, the written record, restart order, only the game's
+                           own folder deleted, exact name only, Steam found without steam.pid);
                            honours JOBS_SELFTEST_TREE
 docs/
   EMBEDDING-SPEC.md        Embedding format spec
