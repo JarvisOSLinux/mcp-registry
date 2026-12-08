@@ -81,6 +81,7 @@ class FakeWeb:
 
     def __call__(self, request, timeout=None):
         self.requests.append(request.full_url)
+        self.timeouts = getattr(self, "timeouts", []) + [(request.full_url, timeout)]
         self.times.append(time.time())
         url = request.full_url
         if url.startswith("https://api.gdeltproject.org/"):
@@ -260,6 +261,36 @@ def a_blocked_gdelt_falls_back_to_the_feeds_and_is_left_alone():
     server.datetime = _Frozen
     err, answer = call(server, "search_news", {"query": "DW story", "days": 3})
     check(not err and answer["articles"] == [], "a matching story older than the window is left out")
+    server.datetime = __import__("datetime")
+
+
+POLLS = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>NPR</title>
+<item><title>U.S. polls tighten before the vote</title><description>Surveys.</description>
+<link>https://npr.example/polls</link><pubDate>Fri, 06 Nov 2026 12:00:00 GMT</pubDate></item>
+<item><title>Award season opens</title><description>Films.</description>
+<link>https://npr.example/award</link><pubDate>Fri, 06 Nov 2026 12:00:00 GMT</pubDate></item>
+</channel></rss>"""
+
+
+@case
+def a_question_with_filler_words_finds_its_headline():
+    """2026-11-10: "recent polls in the U.S." found nothing while GDELT blocked."""
+    server, fake = load_server({"npr": POLLS})
+    server.GDELT_SECONDS_BETWEEN_REQUESTS = 0
+    server.datetime = _Fresh
+    fake.gdelt_status = 429
+    err, answer = call(server, "search_news", {"query": "recent polls United States"})
+    check(not err and [a["link"] for a in answer["articles"]] == ["https://npr.example/polls"],
+          "filler dropped, United States read as U.S., polls as poll")
+    check(not err and "note" not in answer, "a full match is not called partial")
+    err, answer = call(server, "search_news", {"query": "American poll turnout"})
+    check(not err and [a["link"] for a in answer["articles"]] == ["https://npr.example/polls"]
+          and "closest first" in answer.get("note", ""), "nothing matches every word: the closest, said to be partial")
+    err, answer = call(server, "search_news", {"query": "war"})
+    check(not err and answer["articles"] == [], "whole words only: 'war' does not match 'Award'")
+    gdelt = [t for u, t in fake.timeouts if "gdeltproject" in u]
+    check(gdelt and all(t == 8 for t in gdelt), "GDELT is given 8 s, not 20")
+    check(server.GDELT_BACKOFF_SECONDS == 30 * 60, "a block is waited out for 30 minutes")
     server.datetime = __import__("datetime")
 
 

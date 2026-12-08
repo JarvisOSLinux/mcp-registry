@@ -43,8 +43,11 @@ MAX_BYTES = 5 * 1024 * 1024
 GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
 GDELT_SECONDS_BETWEEN_REQUESTS = 5.0
 # After GDELT refuses for asking too fast, leave it alone this long: asking
-# again while it is blocking only extends the block.
-GDELT_BACKOFF_SECONDS = 180
+# again while it is blocking only extends the block, and a block lasts about
+# half an hour (#134).
+GDELT_BACKOFF_SECONDS = 30 * 60
+# A blocked GDELT can take the whole TIMEOUT_SECONDS to say so; the feeds wait.
+GDELT_TIMEOUT_SECONDS = 8
 FEED_CACHE_SECONDS = 5 * 60
 SUMMARY_CHARS = 300
 
@@ -165,7 +168,9 @@ def _cache_path(url: str) -> pathlib.Path | None:
     return CACHE_DIR / (hashlib.sha256(url.encode()).hexdigest() + ".body")
 
 
-def _fetch(url: str, accept: str, cache_seconds: float = 0, spacing: float = 0) -> bytes:
+def _fetch(
+    url: str, accept: str, cache_seconds: float = 0, spacing: float = 0, timeout: float = TIMEOUT_SECONDS
+) -> bytes:
     """GET a document, size-capped, turning every failure into a legible NewsError."""
     path = _cache_path(url) if cache_seconds else None
     if path is not None:
@@ -179,7 +184,7 @@ def _fetch(url: str, accept: str, cache_seconds: float = 0, spacing: float = 0) 
         _wait_turn(host, spacing)
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": accept})
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
@@ -372,6 +377,7 @@ def tool_search_news(arguments: dict) -> dict:
             GDELT_URL + "?" + urllib.parse.urlencode(params),
             "application/json",
             spacing=GDELT_SECONDS_BETWEEN_REQUESTS,
+            timeout=GDELT_TIMEOUT_SECONDS,
         )
         try:
             payload = json.loads(body)
@@ -414,24 +420,55 @@ def tool_search_news(arguments: dict) -> dict:
     return answer
 
 
+# Words a question carries that no headline does: "the recent polls in the US"
+# found nothing because no headline said "recent" (#134).
+_FILLER = {
+    "a", "about", "an", "and", "any", "anything", "are", "at", "breaking", "current",
+    "for", "from", "in", "is", "it", "latest", "new", "news", "newest", "of", "on",
+    "recent", "recently", "stories", "story", "the", "this", "today", "update",
+    "updates", "what", "whats", "with",
+}
+# Headlines write "US" or "U.S.", a question "United States".
+_SAME_PLACE = (
+    (re.compile(r"\bu\.s\.(?:a\.)?|\bunited states(?: of america)?\b|\bamerican?s?\b|\busa\b"), " us "),
+    (re.compile(r"\bu\.k\.|\bunited kingdom\b|\bgreat britain\b|\bbritain\b|\bbritish\b"), " uk "),
+)
+
+
+def _words(text: str) -> set[str]:
+    """Whole words, places spelled one way, plurals as singular."""
+    text = text.lower()
+    for pattern, name in _SAME_PLACE:
+        text = pattern.sub(name, text)
+    return {w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in re.findall(r"\w+", text)}
+
+
 def _search_feeds(query: str, days: int, limit: int, why: str) -> dict:
-    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 1]
+    words = {w for w in _words(query) if len(w) > 1 and w not in _FILLER}
     # Some feeds keep weeks of items; "the latest on X" must not come back
     # with a month-old story because nothing newer matched.
     since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat()
     items, _ = _read_feeds(list(ALL_SOURCES))
-    found = [
-        i
+    scored = [
+        (len(words & _words(f"{i['title']} {i['summary']}")), i)
         for i in items
-        if (i["published"] is None or i["published"] >= since)
-        and all(w in f"{i['title']} {i['summary']}".lower() for w in words)
+        if i["published"] is None or i["published"] >= since
     ]
+    found = [i for hits, i in scored if words and hits == len(words)]
+    partial = not found and len(words) > 1
+    if partial:
+        found = [i for hits, i in sorted(scored, key=lambda s: -s[0]) if hits]
     answer = {
         "query": query,
         "days": days,
         "articles": found[:limit],
         "from": "headlines of the built-in sources, since GDELT was unavailable: " + why,
     }
+    if partial and found:
+        answer["note"] = (
+            f"No headline mentions every word of {query!r}; these mention some of them, "
+            "closest first."
+        )
     if not found:
         answer["note"] = (
             f"None of the built-in sources' headlines from the last {days} days mention "
