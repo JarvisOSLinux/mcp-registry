@@ -461,13 +461,27 @@ Rules worth copying, each one earned:
 
 - **A PTY, not pipes.** Many programs only prompt when they believe a terminal is
   attached, and the prompt is the thing this pattern exists to surface.
-- **The holder must outlive the server.** Detach it — double `fork` plus
-  `setsid` — or it dies with the tool call that started it. Put stdin, stdout
+- **The holder must outlive the server process.** Detach it — double `fork`
+  plus `setsid` — or a signal to the server's process group takes it along.
+  Put stdin, stdout
   and stderr on `/dev/null` in the first fork, before anything lingers: it was
   forked from a process whose stdout is the protocol wire. Let the first fork
   wait for the holder instead of exiting: the job then stays below the call
   that started it for as long as that call runs, so a host can trace a process
   in the job (a `sudo` asking for a password) back to the task it approved.
+- **A job ends with its call.** `run_job` blocks until the job exits, so a
+  server that goes first means the call went away (its caller was stopped, or
+  died) and nobody is left to answer the job. Keep the write end of a pipe open
+  in the server for as long as it lives and let the first fork read the other
+  end: EOF while the job still runs is the cue to stop the job's session,
+  Ctrl+C first (a package manager stops where it chooses on SIGINT and lets go
+  of its lock, which SIGTERM and SIGKILL leave behind), then SIGTERM, then
+  SIGKILL, with a line in the job's log saying why. A command run without a job
+  (`execute_command`) needs the same: a session of its own and a guardian
+  process that stops it unless told it ended. And notice the call going away:
+  dmcp closes a server's stdin when the caller is gone, then signals its group,
+  so while a call blocks, poll stdin for a hang-up (without reading it) and
+  treat SIGTERM as the same news.
 - **Never let the caller type a password.** When the host names an askpass
   program in `SUDO_ASKPASS`, give the job a `sudo` first on its `PATH` that runs
   the real one with `-A`, so sudo asks the host, the host asks the person, and the

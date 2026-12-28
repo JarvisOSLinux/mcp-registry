@@ -11,6 +11,12 @@ holder whose handle (out.log / in.sock / status / pids) lives on the
 filesystem under $XDG_RUNTIME_DIR/jarvis-shell/, because every tool call is a
 fresh, short-lived server process and only the filesystem survives between
 calls.
+
+What a call starts ends with the call. When the call goes away before its
+command ends (whoever started it was stopped or died), the command is
+stopped: Ctrl+C, then SIGTERM, then SIGKILL. A job's watcher (_spawn_holder)
+and a command's guardian (_guard) do it from processes of their own, so it
+happens however this server goes, SIGKILL included.
 """
 
 import codecs
@@ -395,6 +401,161 @@ def _expand_home(word: str) -> str:
     return word
 
 
+class _CallerGone(BaseException):
+    """The call went away: dmcp hung up, or stopped this server with SIGTERM."""
+
+
+def _on_sigterm(signum, frame):
+    raise _CallerGone()
+
+
+def _caller_gone() -> bool:
+    """Whether dmcp has hung up on this server's stdin.
+
+    Polled, never read, so a request waiting on the pipe stays for the main
+    loop."""
+    if not hasattr(select, "poll"):
+        return False
+    poller = select.poll()
+    poller.register(sys.stdin.fileno(), 0)
+    try:
+        events = poller.poll(0)
+    except OSError:
+        return False
+    return any(ev & (select.POLLHUP | select.POLLERR) for _fd, ev in events)
+
+
+def _stop_group(pgid: int) -> None:
+    """Ctrl+C, then SIGTERM, then SIGKILL to a process group, each given its grace."""
+    for sig, grace in _STOP_STAGES:
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            return
+        deadline = time.monotonic() + grace
+        while _group_alive(pgid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not _group_alive(pgid):
+            return
+
+
+def _detach_from_server(keep: tuple) -> None:
+    """Make a forked process its own: a new session, off the server's pipes.
+
+    The server's stdout is the JSON-RPC wire, and any other end of a pipe it
+    holds (another job's lifeline, a command's output) must not stay open
+    here. SIGTERM is the server's call-gone signal, not this process's.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(devnull, fd)
+    try:
+        open_fds = [int(name) for name in os.listdir("/proc/self/fd")]
+    except OSError:
+        open_fds = list(range(3, 256))
+    for fd in open_fds:
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _guard(pgid: int) -> int:
+    """Start a guardian that stops the process group unless told it ended.
+
+    Returns the pipe end to tell it on (_ended). If this server goes first,
+    however it goes, the guardian reads EOF instead and stops the group.
+    """
+    read_fd, write_fd = os.pipe()
+    first = os.fork()
+    if first == 0:
+        try:
+            _detach_from_server(keep=(read_fd,))
+            if os.fork() == 0:
+                try:
+                    try:
+                        said = os.read(read_fd, 1)
+                    except OSError:
+                        said = b""
+                    if not said:
+                        _stop_group(pgid)
+                finally:
+                    os._exit(0)
+        finally:
+            os._exit(0)
+    os.close(read_fd)
+    os.waitpid(first, 0)
+    return write_fd
+
+
+def _ended(said) -> None:
+    """Tell a command's guardian the command ended while its call still ran."""
+    if said is None:
+        return
+    try:
+        os.write(said, b"1")
+    except OSError:
+        pass
+    os.close(said)
+
+
+def _run_command(argv: list, *, script=None, cwd=None, env=None, timeout=None) -> tuple:
+    """Run a command to its end as subprocess.run does: (exit code, stdout, stderr).
+
+    The command has a session of its own, so a stop or a timeout reaches what
+    it started and nothing else. If the call goes away first, this server
+    exits, nobody being left to answer, and the command's guardian stops it.
+    """
+    proc = subprocess.Popen(
+        argv,
+        # The server's own stdin IS the JSON-RPC channel from dmcp. Without
+        # this, a command that reads stdin (e.g. `pacman -Syu` prompting
+        # [Y/n]) inherits that pipe: it blocks forever waiting on input the
+        # channel will never carry, and can even swallow a later request off
+        # the wire. DEVNULL turns an interactive prompt into an immediate
+        # EOF, so such a command aborts with a legible error instead of
+        # hanging. Non-interactive invocation (`--noconfirm`, `-y`) is the
+        # caller's job — TLA already confirmed the command upstream.
+        stdin=subprocess.DEVNULL if script is None else subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+    )
+    said = _guard(proc.pid) if hasattr(os, "fork") else None
+    try:
+        result = _wait_for_command(proc, argv, script, timeout)
+    except Exception:
+        _ended(said)
+        raise
+    _ended(said)
+    return result
+
+
+def _wait_for_command(proc, argv: list, script, timeout) -> tuple:
+    started = time.monotonic()
+    while True:
+        try:
+            stdout, stderr = proc.communicate(input=script, timeout=0.2)
+            return proc.returncode, stdout, stderr
+        except subprocess.TimeoutExpired:
+            script = None
+        if _caller_gone():
+            raise _CallerGone()
+        if timeout is not None and time.monotonic() - started > timeout:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (AttributeError, OSError):
+                proc.kill()
+            proc.communicate()
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+
 def _call_execute_command(arguments: dict) -> dict:
     command = _expand_home(arguments["command"])
     args = [_expand_home(str(a)) for a in arguments.get("args") or []]
@@ -411,35 +572,15 @@ def _call_execute_command(arguments: dict) -> dict:
     env.update(extra_env)
 
     try:
-        proc = subprocess.run(
-            [command] + args,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            timeout=timeout,
-            env=env,
-            # The server's own stdin IS the JSON-RPC channel from dmcp. Without
-            # this, a command that reads stdin (e.g. `pacman -Syu` prompting
-            # [Y/n]) inherits that pipe: it blocks forever waiting on input the
-            # channel will never carry, and can even swallow a later request off
-            # the wire. DEVNULL turns an interactive prompt into an immediate
-            # EOF, so such a command aborts with a legible error instead of
-            # hanging. Non-interactive invocation (`--noconfirm`, `-y`) is the
-            # caller's job — TLA already confirmed the command upstream.
-            stdin=subprocess.DEVNULL,
+        code, stdout, stderr = _run_command(
+            [command] + args, cwd=cwd, env=env, timeout=timeout
         )
         # Inspect only the tail so a "[Y/n]" mentioned mid-output (a package
         # list, a changelog) does not read as a live prompt.
         needs_input = _detect_unanswered_prompt(
-            ((proc.stdout or "") + (proc.stderr or ""))[-200:]
+            ((stdout or "") + (stderr or ""))[-200:]
         )
-        return _run_result(
-            proc.returncode == 0,
-            proc.returncode,
-            proc.stdout,
-            proc.stderr,
-            needs_input,
-        )
+        return _run_result(code == 0, code, stdout, stderr, needs_input)
     except FileNotFoundError:
         return _run_result(False, 127, "", f"Command not found: {command}")
     except subprocess.TimeoutExpired:
@@ -459,21 +600,10 @@ def _call_execute_script(arguments: dict) -> dict:
     env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 
     try:
-        proc = subprocess.run(
-            ["/bin/sh"],
-            input=script,
-            capture_output=True,
-            text=True,
-            cwd=cwd,
-            timeout=timeout,
-            env=env,
+        code, stdout, stderr = _run_command(
+            ["/bin/sh"], script=script, cwd=cwd, env=env, timeout=timeout
         )
-        return _run_result(
-            proc.returncode == 0,
-            proc.returncode,
-            proc.stdout,
-            proc.stderr,
-        )
+        return _run_result(code == 0, code, stdout, stderr)
     except subprocess.TimeoutExpired:
         return _run_result(False, -1, "", f"Script timed out after {timeout}s")
     except Exception as exc:
@@ -558,6 +688,10 @@ _JOB_FINISHED_TTL_SECS = 24 * 60 * 60
 _JOB_SWEEP_GRACE_SECS = 60
 _JOB_KILL_GRACE_SECS = 2.0
 _JOB_HOLDER_READY_TIMEOUT_SECS = 10
+# How a command is stopped once the call that started it has gone. Ctrl+C
+# comes first and gets a minute: on SIGINT a package manager stops where it
+# chooses and lets go of its lock, which SIGTERM and SIGKILL leave behind.
+_STOP_STAGES = ((signal.SIGINT, 60.0), (signal.SIGTERM, 5.0), (signal.SIGKILL, 0.0))
 
 # Sterilization (issue #69). out.log is written byte-exact and read
 # rendered: under a PTY a progress bar redraws one line thousands of times and
@@ -1060,9 +1194,9 @@ def _spawn_holder(job_dir: str, command: str) -> None:
     fork stays as its parent until it ends instead of exiting at once: while
     this call runs, the job's processes are descendants of the process that
     started it, so a host can tell this job's `sudo` from anyone else's by
-    walking /proc (see _write_sudo_askpass). When this call ends first, the
-    first fork is reparented and the job carries on. The pipe makes startup
-    synchronous: by the
+    walking /proc (see _write_sudo_askpass). The first fork also watches this
+    server (_watch_the_call) and stops the job if the server goes first. The
+    ready pipe makes startup synchronous: by the
     time the ready byte arrives, holder.pid, in.sock and child.pid all exist.
     A holder that dies during setup closes the pipe instead, and the caller's
     wait loop reports that as crashed (or exited -1, when the holder got far
@@ -1071,28 +1205,25 @@ def _spawn_holder(job_dir: str, command: str) -> None:
     because falling into the blocking read would hang run_job forever.
     """
     read_fd, write_fd = os.pipe()
+    life_r, life_w = os.pipe()
     first = os.fork()
     if first == 0:
         try:
-            os.close(read_fd)
-            os.setsid()
             # Off the server's pipes before lingering: dmcp reads them to EOF.
-            devnull = os.open(os.devnull, os.O_RDWR)
-            os.dup2(devnull, 0)
-            os.dup2(devnull, 1)
-            os.dup2(devnull, 2)
-            if devnull > 2:
-                os.close(devnull)
+            _detach_from_server(keep=(write_fd, life_r))
             holder = os.fork()
             if holder == 0:
+                os.close(life_r)
                 _holder_main(job_dir, command, write_fd)
             # Only the holder may keep the ready pipe open, so its death
             # still reads as EOF.
             os.close(write_fd)
-            os.waitpid(holder, 0)
+            _watch_the_call(job_dir, holder, life_r)
         finally:
             os._exit(0)
     os.close(write_fd)
+    os.close(life_r)
+    # life_w stays open until this server exits: that EOF is the watcher's cue.
     ready, _, _ = select.select([read_fd], [], [], _JOB_HOLDER_READY_TIMEOUT_SECS)
     if not ready:
         # A dead holder closes the pipe (readable EOF); only a wedged-but-alive
@@ -1114,6 +1245,39 @@ def _spawn_holder(job_dir: str, command: str) -> None:
     except OSError:
         pass
     os.close(read_fd)
+
+
+def _watch_the_call(job_dir: str, holder: int, life_r: int) -> None:
+    """Wait for the holder, and stop the job if the server that started it goes first.
+
+    The server holds the pipe's write end until it exits, so EOF means the
+    server is gone: it answered (the job has ended), or its call went away.
+    """
+    while True:
+        ready, _, _ = select.select([life_r], [], [], 0.5)
+        if os.waitpid(holder, os.WNOHANG)[0] == holder:
+            return
+        if ready:
+            break
+    # A server that answered did so after the holder recorded the exit, which
+    # it does within half a second of the command ending.
+    deadline = time.monotonic() + 1.0
+    while _job_state(job_dir)[0] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pgid = _read_int(_job_file(job_dir, _JOB_CHILD_PID))
+    if _job_state(job_dir)[0] == "running" and pgid is not None:
+        try:
+            log_fd = os.open(_job_file(job_dir, _JOB_LOG), os.O_WRONLY | os.O_APPEND)
+            os.write(
+                log_fd,
+                f"\n{_STERILIZE_TAG} The call that started this job went away; "
+                "stopping it (Ctrl+C, then SIGTERM, then SIGKILL).\n".encode(),
+            )
+            os.close(log_fd)
+        except OSError:
+            pass
+        _stop_group(pgid)
+    os.waitpid(holder, 0)
 
 
 def _write_sudo_askpass(job_dir: str) -> None:
@@ -1358,6 +1522,9 @@ def _call_run_job(arguments: dict) -> dict:
         state, code = _job_state(job_dir)
         if state != "running":
             break
+        if _caller_gone():
+            # The job's watcher stops it once this server is gone.
+            os._exit(1)
         if timeout is not None and time.monotonic() - started > timeout:
             _terminate_job(job_dir)
             state, code = "timeout", None
@@ -1658,6 +1825,14 @@ def _handle(request: dict) -> dict | None:
 
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        _serve()
+    except _CallerGone:
+        os._exit(1)
+
+
+def _serve() -> None:
     try:
         _sweep_stale_jobs()
     except Exception:

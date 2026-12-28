@@ -59,6 +59,13 @@ command, real Unix sockets, real signals.
      runs, the job's processes descend from the server process that started
      it, which is how a host's askpass relay tells this job's sudo from
      anyone else's.
+ 11. What a call starts ends with the call. A job whose call goes away
+     before it ends (the server's stdin hung up, the server got SIGTERM, or
+     it was SIGKILLed) is stopped by its watcher, Ctrl+C first, with a note
+     in its log; an execute_command or execute_script command likewise, by
+     its guardian. The stop escalates to SIGTERM and SIGKILL for a command
+     that ignores the earlier signal. A call that ends normally stops
+     nothing: no note, and a command's background child keeps running.
 
 Offline, stdlib only.
 
@@ -1338,6 +1345,174 @@ def sudo_askpass_tests(env, root):
 
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 11: what a call starts ends with the call
+# ---------------------------------------------------------------------------
+
+def _trap_script(mark, pidfile):
+    """sh that records its pid, says it got Ctrl+C, and otherwise waits."""
+    return (
+        f"echo $$ > {shlex.quote(str(pidfile))}; "
+        f"trap 'echo got-int > {shlex.quote(str(mark))}; exit 130' INT; "
+        "while :; do sleep 0.2; done"
+    )
+
+
+def _group_gone(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _kill_group(pgid):
+    if pgid is None:
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _read_pid(path):
+    try:
+        return int(pathlib.Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def call_gone_tests(env, root):
+    print("  call_gone")
+    work = pathlib.Path(root) / "call-gone"
+    work.mkdir()
+    jobs = pathlib.Path(root) / "jarvis-shell"
+
+    def end(server, how):
+        if how == "hang-up":
+            server.proc.stdin.close()
+        elif how == "SIGTERM":
+            server.proc.send_signal(signal.SIGTERM)
+        else:
+            server.proc.kill()
+
+    for how in ("hang-up", "SIGTERM", "SIGKILL"):
+        job = f"gone-{how.lower()}"
+        mark = work / f"{job}.int"
+        server = Server(env)
+        pgid = None
+        try:
+            server.initialize()
+            server.send_call(1, "run_job", {"command": _trap_script(mark, work / f"{job}.pid"), "job": job})
+            child_pid = jobs / job / "child.pid"
+            check(wait_until(child_pid.exists), f"run_job started ({how})")
+            pgid = _read_pid(child_pid)
+            end(server, how)
+            check(wait_until(lambda: server.proc.poll() is not None, timeout=5),
+                  f"the server exits once its call went away ({how})")
+            check(wait_until(mark.exists, timeout=10),
+                  f"the job got Ctrl+C when its call went away ({how})")
+            check(pgid is not None and wait_until(lambda: _group_gone(pgid), timeout=10),
+                  f"the job's process group is gone ({how})")
+            check(wait_until((jobs / job / "status").exists, timeout=5),
+                  f"the job's holder recorded its end ({how})")
+            log = (jobs / job / "out.log").read_text(errors="replace")
+            check("went away" in log, f"the job's log says why it was stopped ({how})")
+        finally:
+            server.proc.kill()
+            _kill_group(pgid)
+
+    for tool in ("execute_command", "execute_script"):
+        for how in ("hang-up", "SIGKILL"):
+            name = f"{tool}-{how.lower()}"
+            mark = work / f"{name}.int"
+            pidfile = work / f"{name}.pid"
+            script = _trap_script(mark, pidfile)
+            if tool == "execute_command":
+                arguments = {"command": "sh", "args": ["-c", script]}
+            else:
+                arguments = {"script": script}
+            server = Server(env)
+            pgid = None
+            try:
+                server.initialize()
+                server.send_call(1, tool, arguments)
+                check(wait_until(lambda: _read_pid(pidfile) is not None), f"{tool} started ({how})")
+                pgid = _read_pid(pidfile)
+                end(server, how)
+                check(wait_until(lambda: server.proc.poll() is not None, timeout=5),
+                      f"the server exits once its {tool} call went away ({how})")
+                check(wait_until(mark.exists, timeout=10),
+                      f"the {tool} command got Ctrl+C when its call went away ({how})")
+                check(pgid is not None and wait_until(lambda: _group_gone(pgid), timeout=10),
+                      f"the {tool} command's process group is gone ({how})")
+            finally:
+                server.proc.kill()
+                _kill_group(pgid)
+                if pgid is not None:
+                    # Where a command shares the server's group, it leads none.
+                    try:
+                        os.kill(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+    print("  call_ended_normally")
+    server = Server(env)
+    server.initialize()
+    is_err, payload = server.call(1, "run_job", {"command": "echo done", "job": "normal-end"})
+    check(not is_err and payload.get("exit_code") == 0, "a job that ends on its own returns normally")
+    bg = work / "background.pid"
+    is_err, payload = server.call(
+        2, "execute_command",
+        {"command": "sh", "args": ["-c", f"sleep 30 > /dev/null 2>&1 & echo $! > {shlex.quote(str(bg))}"]},
+    )
+    check(not is_err, "an execute_command that ends on its own returns normally")
+    server.close()
+    time.sleep(1.5)
+    log = (jobs / "normal-end" / "out.log").read_text(errors="replace")
+    check("went away" not in log, "a job whose call answered gets no stop note")
+    bg_pid = _read_pid(bg)
+    alive = bg_pid is not None
+    if alive:
+        try:
+            os.kill(bg_pid, 0)
+        except OSError:
+            alive = False
+    check(alive, "a command's background child outlives a call that ended normally")
+    if bg_pid is not None:
+        try:
+            os.kill(bg_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    print("  stop_escalates")
+    mod = load_server_module(USER_SERVER, "jarvis_shell_stop_stages")
+    if not hasattr(mod, "_stop_group"):
+        check(False, "the server has a staged stop (_stop_group)")
+        return
+    mod._STOP_STAGES = ((signal.SIGINT, 0.5), (signal.SIGTERM, 0.5), (signal.SIGKILL, 0.0))
+    for ignored, expected in (("INT", "SIGTERM"), ("INT TERM", "SIGKILL")):
+        proc = subprocess.Popen(
+            ["sh", "-c", f"trap '' {ignored}; while :; do sleep 0.1; done"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            time.sleep(0.3)
+            started = time.monotonic()
+            mod._stop_group(proc.pid)
+            took = time.monotonic() - started
+            code = proc.wait(timeout=5)
+            check(_group_gone(proc.pid), f"a command ignoring {ignored} is stopped all the same")
+            check(code == -getattr(signal, expected), f"a command ignoring {ignored} ends by {expected}")
+            check(took >= 0.4, f"{expected} came only after the earlier grace ({took:.2f}s)")
+        finally:
+            _kill_group(proc.pid)
+
+
 def cleanup_jobs(root):
     """Best-effort teardown of any holder a failed test left running."""
     jobs_root = pathlib.Path(root) / "jarvis-shell"
@@ -1379,6 +1554,7 @@ def main():
         live_stream_tests(env, root)
         no_xdg_tests()
         sudo_askpass_tests(env, root)
+        call_gone_tests(env, root)
     finally:
         cleanup_jobs(root)
         shutil.rmtree(root, ignore_errors=True)
