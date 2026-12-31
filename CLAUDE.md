@@ -209,7 +209,12 @@ that can prompt. Both are documented for third-party authors in
   state cannot survive to the call that answers a prompt: the job's handle lives
   on the **filesystem** (`$XDG_RUNTIME_DIR/jarvis-shell/<job>/`, uid-checked,
   `/tmp` fallback) behind a detached PTY holder, whose first fork stays its
-  parent so the job remains below the call that started it while that call runs.
+  parent so the job remains below the call that started it while that call runs,
+  and stops the job (Ctrl+C, then SIGTERM, then SIGKILL) if the server goes
+  before the job ends: what a call starts ends with the call. `execute_command`
+  and `execute_script` run their command in a session of its own with a guardian
+  that does the same, and the server exits when its stdin hangs up or it gets
+  SIGTERM mid-call.
   `run_job` blocks and streams to
   stderr (stdout is the wire), and carries `blocking: true` +
   `suggestedRemindAfter: 30`. With `SUDO_ASKPASS` set (JARVIS's password popup,
