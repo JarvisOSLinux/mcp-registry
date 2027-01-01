@@ -1506,7 +1506,12 @@ def call_gone_tests(env, root):
             mod._stop_group(proc.pid)
             took = time.monotonic() - started
             code = proc.wait(timeout=5)
-            check(_group_gone(proc.pid), f"a command ignoring {ignored} is stopped all the same")
+            # sh is reaped at once; its `sleep` child, killed with it, leaves
+            # the group a moment later (CI, 2027-01-01).
+            check(
+                wait_until(lambda: _group_gone(proc.pid), timeout=5),
+                f"a command ignoring {ignored} is stopped all the same",
+            )
             check(code == -getattr(signal, expected), f"a command ignoring {ignored} ends by {expected}")
             check(took >= 0.4, f"{expected} came only after the earlier grace ({took:.2f}s)")
         finally:
