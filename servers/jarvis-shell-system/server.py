@@ -274,6 +274,7 @@ def _run_result(
     stdout: str,
     stderr: str,
     needs_input: dict | None = None,
+    note: str | None = None,
 ) -> dict:
     payload = {
         "success": success,
@@ -284,6 +285,8 @@ def _run_result(
     # Purely additive: a detected prompt never flips success or exit_code.
     if needs_input is not None:
         payload["needs_input"] = needs_input
+    if note is not None:
+        payload["note"] = note
     return {
         "content": [
             {
@@ -538,6 +541,73 @@ def _wait_for_command(proc, argv: list, script, timeout) -> tuple:
             raise subprocess.TimeoutExpired(argv, timeout)
 
 
+# What a shell would have read as syntax. ";" alone is left out: find's
+# -exec ... ; needs it as a plain argument, which is what it gets here.
+_SHELL_OPERATORS = {
+    "|", "||", "&&", "&", ">", ">>", "<", "<<", "2>", "2>>", "&>", "2>&1", ">&2", "1>&2",
+}
+_REDIRECT_PREFIXES = (">", "2>", "&>")
+_NOT_A_PROGRAM = set(" \t|&;<>()$`*?\"'")
+
+
+def _shell_syntax(args: list) -> list:
+    """The arguments a shell would have taken as syntax, not as text."""
+    found = []
+    for word in args:
+        if (
+            word in _SHELL_OPERATORS
+            or word.startswith(_REDIRECT_PREFIXES)
+            or (word.startswith("<") and word[1:2] in ("/", "~", "."))
+            or (word.endswith(";") and word != ";")
+            or "$(" in word
+            or "`" in word
+        ):
+            found.append(word)
+    return found
+
+
+def _cut(text: str, limit: int = 80) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _no_shell_note(command: str, args: list, failed: bool) -> str | None:
+    """Why a call that reads like a shell line did not run as one (Test D,
+    2027-01-01: `ls -laS ~/Downloads | head -6` failed nine times in a row
+    with `ls: invalid option -- '6'`, and `echo test > ~/notes.txt` printed
+    its text, exited 0 and wrote nothing). Added to the result, like
+    needs_input; the call itself runs as sent."""
+    syntax = _shell_syntax(args)
+    if syntax:
+        shown = ", ".join(repr(w) for w in syntax[:4])
+        were = "was" if len(syntax) == 1 else "were"
+        return (
+            f"execute_command runs {_cut(command)!r} without a shell, so {shown} "
+            f"{were} passed to it as text, not read as shell syntax. Send a line "
+            "with pipes, redirects, ';', '&&' or globs to execute_script as its "
+            "script."
+        )
+    if failed:
+        globbed = [w for w in args if any(c in w for c in "*?[") and not os.path.exists(w)]
+        if globbed:
+            return (
+                f"execute_command runs no shell, so {_cut(globbed[0])!r} was not expanded. "
+                "Send a line with globs to execute_script as its script."
+            )
+    return None
+
+
+def _not_a_program(command: str) -> str | None:
+    """The error for a whole command line sent as the program's name."""
+    if not any(c in _NOT_A_PROGRAM for c in command.strip()):
+        return None
+    return (
+        f"No program is named {_cut(command)!r}: execute_command takes one program in "
+        "'command' and its arguments in 'args', and runs no shell. Send a "
+        "command line (with ';', pipes, redirects, quotes or globs) to "
+        "execute_script as its script."
+    )
+
+
 def _call_execute_command(arguments: dict) -> dict:
     command = _expand_home(arguments["command"])
     args = [_expand_home(str(a)) for a in arguments.get("args") or []]
@@ -562,11 +632,24 @@ def _call_execute_command(arguments: dict) -> dict:
         needs_input = _detect_unanswered_prompt(
             ((stdout or "") + (stderr or ""))[-200:]
         )
-        return _run_result(code == 0, code, stdout, stderr, needs_input)
+        return _run_result(
+            code == 0,
+            code,
+            stdout,
+            stderr,
+            needs_input,
+            _no_shell_note(command, args, code != 0),
+        )
     except FileNotFoundError:
-        return _run_result(False, 127, "", f"Command not found: {command}")
+        return _run_result(
+            False, 127, "", _not_a_program(command) or f"Command not found: {command}"
+        )
     except subprocess.TimeoutExpired:
         return _run_result(False, -1, "", f"Command timed out after {timeout}s")
+    except OSError as exc:
+        # A whole line as the program's name can be too long for one
+        # ("[Errno 36] File name too long").
+        return _run_result(False, -1, "", _not_a_program(command) or str(exc))
     except Exception as exc:
         return _run_result(False, -1, "", str(exc))
 

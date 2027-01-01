@@ -352,6 +352,73 @@ def cwd_tests():
             )
 
 
+def no_shell_tests():
+    """A call that reads like a shell line says why it did not run as one.
+
+    Test D (2027-01-01): the model sent `ls -laS ~/Downloads | head -6` to
+    execute_command nine ways, each failing with `ls: invalid option -- '6'`,
+    and `echo test > ~/notes.txt` printed its text, exited 0 and wrote
+    nothing. The call still runs as sent; the result carries a `note` naming
+    what a shell would have read, and a whole command line sent as the
+    program's name gets an error that says so.
+    """
+    with tempfile.TemporaryDirectory() as home:
+        target = os.path.join(home, "notes.txt")
+        env = dict(os.environ, HOME=home)
+        line = "sleep 90; echo done and tell me when it's finished."
+        calls = [
+            ("execute_command", {"command": "ls", "args": ["-la", "~", "|", "head", "-2"]}),
+            ("execute_command", {"command": "echo", "args": ["test", ">", target]}),
+            ("execute_command", {"command": "ls", "args": [os.path.join(home, "*.txt")]}),
+            ("execute_command", {"command": line}),
+            ("execute_command", {"command": "echo '" + "x" * 300 + "' > notes.txt"}),
+            ("execute_command", {"command": "find", "args": [home, "-maxdepth", "0", "-exec", "echo", "{}", ";"]}),
+            ("execute_command", {"command": "echo", "args": ["plain", "words"]}),
+            ("execute_command", {"command": "no-such-program-here"}),
+        ]
+        servers = ((USER_SERVER, "jarvis-shell"), (SYSTEM_SERVER, "jarvis-shell-system"))
+        for server_path, tag in servers:
+            print(f"  no_shell[{tag}]")
+            piped, wrote, globbed, whole, long_line, find, plain, missing = rpc(
+                server_path, calls, env=env
+            )
+            check(
+                "'|' was passed to it as text" in piped.get("note", "")
+                and "execute_script" in piped["note"],
+                "a pipe in args is named in a note pointing to execute_script",
+            )
+            check(
+                wrote["success"] is True
+                and "'>'" in wrote.get("note", "")
+                and not os.path.exists(target),
+                "a redirect that wrote nothing is named even though the call succeeded",
+            )
+            check(
+                "was not expanded" in globbed.get("note", ""),
+                "a glob that matched nothing, in a failed call, is named",
+            )
+            check(
+                whole["exit_code"] == 127
+                and whole["stderr"].startswith("No program is named")
+                and "execute_script" in whole["stderr"],
+                "a whole command line as the program's name says so",
+            )
+            check(
+                long_line["stderr"].startswith("No program is named")
+                and len(long_line["stderr"]) < 400,
+                "a command line too long for a file name says so, cut short",
+            )
+            check(
+                find["success"] is True and "note" not in find,
+                "find's -exec ... ; gets no note",
+            )
+            check("note" not in plain, "a plain call gets no note")
+            check(
+                missing["stderr"] == "Command not found: no-such-program-here",
+                "a missing program is still reported as not found",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Half 3: the two files keep the shared bodies byte-identical
 # ---------------------------------------------------------------------------
@@ -378,6 +445,10 @@ def identity_tests():
         "def _expand_home(",
         "def _call_execute_command(",
         "def _call_execute_script(",
+        "def _shell_syntax(",
+        "def _no_shell_note(",
+        "def _not_a_program(",
+        "def _run_result(",
     ):
         u = extract_block(user_src, header)
         s = extract_block(system_src, header)
@@ -389,6 +460,7 @@ def main():
     jsonrpc_tests()
     tilde_tests()
     cwd_tests()
+    no_shell_tests()
     identity_tests()
     if FAILURES:
         print(f"\nFAIL: {len(FAILURES)} needs_input self-test assertion(s) failed.")
