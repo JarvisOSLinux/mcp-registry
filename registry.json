@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated": "2026-12-28T16:31:10Z",
+  "updated": "2027-01-01T16:56:46Z",
   "signing": {
     "keyringUrl": null,
     "signatures": []
@@ -24278,7 +24278,7 @@
       ],
       "trustStatus": "community",
       "integrity": {
-        "manifestSha256": "d37d4027a5b6d2d64d2a631ac6f45a8922be59ca9afda74fbe9afe6fce648f37",
+        "manifestSha256": "c3b79ae3ab5a97cbfa998972e1636008005806534596d8c230d80f2659600388",
         "setupScriptSha256": "7413c8582019a78155f36778f4fa39837beb00a7b375f84ad7564ad44eb5f607",
         "setupScriptWindowsSha256": "ed8aad3a3d1bc6191ce80b6793d4571fcb331429637a0d774a6aef4e202d83a1"
       },

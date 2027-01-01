@@ -70,7 +70,7 @@
     },
     {
       "name": "get_forecast",
-      "description": "Daily forecast out to 16 days: high and low temperature, precipitation total and probability, max wind, UV index, sunrise and sunset",
+      "description": "Daily forecast from today out to 16 days, each day with its date (today is the first, so tomorrow needs days of 2 or more): high and low temperature, precipitation total and probability, max wind, UV index, sunrise and sunset",
       "threat_level": "safe"
     },
     {

@@ -517,7 +517,9 @@ TOOLS = [
             "Daily forecast: high and low temperature, precipitation total and "
             "probability, max wind, UV index, sunrise and sunset, and a plain-language "
             "description per day. Returns one object per day rather than parallel "
-            "arrays. Use this for 'tomorrow' or 'this week'. " + _LOCATION_HELP
+            "arrays. The first day is today, and each day carries its date, so "
+            "'tomorrow' needs days of 2 or more and is the second day. Use this "
+            "for 'tomorrow' or 'this week'. " + _LOCATION_HELP
             + " " + _UNITS_HELP
         ),
         "inputSchema": {
@@ -528,7 +530,10 @@ TOOLS = [
                 "longitude": {"type": "number", "description": "Longitude, -180 to 180."},
                 "days": {
                     "type": "integer",
-                    "description": "Number of days from today, 1-16. Default 7.",
+                    "description": (
+                        "How many days, counting today as the first: 1 is today "
+                        "only, 2 is today and tomorrow. 1-16, default 7."
+                    ),
                 },
                 "units": {
                     "type": "string",
