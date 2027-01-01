@@ -52,7 +52,7 @@
   "source": {
     "type": "git",
     "url": "https://github.com/JarvisOSLinux/mcp-registry.git",
-    "rev": "fdbe754c1da1efb0c5de63da404a0428ba558999",
+    "rev": "8d3223c6df66e4b5d1cefa147aa05c18ed7546d2",
     "path": "servers/weather"
   },
   "setupScript": "setup.sh",
