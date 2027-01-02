@@ -1359,13 +1359,27 @@ def _trap_script(mark, pidfile):
 
 
 def _group_gone(pgid):
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return True
-    except OSError:
+    """No live process left in the group. A killed member whose parent died
+    first stays a zombie until PID 1 reaps it, which on the PR runner can
+    be never (2027-01-01); killpg(pgid, 0) still counts it."""
+    proc = pathlib.Path("/proc")
+    if not proc.is_dir():
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
         return False
-    return False
+    for stat in proc.glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        # After the command's name: state, ppid, pgrp.
+        if len(fields) > 2 and fields[2] == str(pgid) and fields[0] != "Z":
+            return False
+    return True
 
 
 def _kill_group(pgid):
@@ -1506,7 +1520,12 @@ def call_gone_tests(env, root):
             mod._stop_group(proc.pid)
             took = time.monotonic() - started
             code = proc.wait(timeout=5)
-            check(_group_gone(proc.pid), f"a command ignoring {ignored} is stopped all the same")
+            # sh is reaped at once; its `sleep` child, killed with it, leaves
+            # the group a moment later (CI, 2027-01-01).
+            check(
+                wait_until(lambda: _group_gone(proc.pid), timeout=5),
+                f"a command ignoring {ignored} is stopped all the same",
+            )
             check(code == -getattr(signal, expected), f"a command ignoring {ignored} ends by {expected}")
             check(took >= 0.4, f"{expected} came only after the earlier grace ({took:.2f}s)")
         finally:
