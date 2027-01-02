@@ -1,6 +1,6 @@
 {
   "version": "1.0",
-  "updated": "2027-01-01T16:56:46Z",
+  "updated": "2027-01-02T00:24:12Z",
   "signing": {
     "keyringUrl": null,
     "signatures": []
@@ -4872,7 +4872,7 @@
       "trustStatus": "official",
       "manifest": "https://raw.githubusercontent.com/JarvisOSLinux/mcp-registry/main/servers/jarvis-shell/manifest.json",
       "integrity": {
-        "manifestSha256": "589a0c05837658c51b0f28d857e728e568826f70f86974d1048d02aa91e59458",
+        "manifestSha256": "a6a43463e409d0bacf12c624b6ec384472bd98bafc7fb670a4e8e9e4811ffdc7",
         "setupScriptSha256": "a270a38cdb72cf3a161e0023b598db77bc9b7f0d2390316ed9ea55268ee1261d"
       },
       "embeddings": {
@@ -5696,7 +5696,7 @@
       "trustStatus": "official",
       "manifest": "https://raw.githubusercontent.com/JarvisOSLinux/mcp-registry/main/servers/jarvis-shell-system/manifest.json",
       "integrity": {
-        "manifestSha256": "39dae3dc1df706e86124b0e10c5e6b8c197de421fdb355fd65b964c3321b8e01",
+        "manifestSha256": "e69e921197ce6712a5b4751ea5fd8f3c9fe45a0e4733484c5b273ae940d97e36",
         "setupScriptSha256": "a270a38cdb72cf3a161e0023b598db77bc9b7f0d2390316ed9ea55268ee1261d"
       },
       "embeddings": {
