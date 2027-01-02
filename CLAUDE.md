@@ -41,8 +41,9 @@ scripts/
                            (official-tier source pin, manifest hosting,
                            lifting a revocation, manifest-change review signal)
   selftest_needs_input.py  Self-test of the shell servers' execute_command: needs_input
-                           report, leading-~ expansion (it runs no shell) and the
-                           missing-cwd error
+                           report, leading-~ expansion (it runs no shell), the
+                           missing-cwd error, and the note and error for a call
+                           written as a shell line
   selftest_jobs.py         End-to-end self-test of the jarvis-shell job model
   selftest_threat_level.py Temp-dir self-test for the tool threat_level check
   selftest_categories.py   Temp-dir self-test for the category vocabulary,
@@ -203,7 +204,12 @@ that can prompt. Both are documented for third-party authors in
   interactive command hits EOF and aborts legibly instead of hanging; the tool
   then inspects the output tail and attaches a purely additive
   `needs_input` (prompted / prompt / hint) when the last line is still a prompt.
-  A report, never a dialogue. Gated by `scripts/selftest_needs_input.py`.
+  A report, never a dialogue. It runs no shell: when its arguments hold what
+  a shell would read as syntax (`|`, `>`, `&&`, `$(`, a `;` ending a word), or
+  a glob matched nothing in a failed call, the result carries a `note` naming
+  it and pointing to `execute_script`, and a whole command line sent as the
+  program's name gets an error that says so. Gated by
+  `scripts/selftest_needs_input.py`.
 - **The job model** — `run_job` / `send_input` / `read_output` / `kill_job`. Every
   tool call is a fresh server process (one-shot dmcp lifecycle), so in-process
   state cannot survive to the call that answers a prompt: the job's handle lives
@@ -280,7 +286,7 @@ python scripts/remove_server.py <id>    # Hard-excise a server (--force for live
 python scripts/selftest_platform_format.py  # Offline self-test: per-transport platforms + setup.ps1 hashing
 python scripts/selftest_embedding_drift.py  # Offline self-test: stale/missing embedding detection + severity
 python scripts/selftest_trust_gate.py   # Offline self-test: official-tier pin, manifest hosting, revocation lifting
-python scripts/selftest_needs_input.py  # Offline self-test: unanswered-prompt detection + leading-~ expansion + missing-cwd error in the shell servers
+python scripts/selftest_needs_input.py  # Offline self-test: unanswered-prompt detection + leading-~ expansion + missing-cwd error + shell-line note in the shell servers
 python scripts/selftest_jobs.py         # Offline self-test: jarvis-shell interactive job model (PTY jobs, real JSON-RPC)
 python scripts/selftest_threat_level.py # Offline self-test: per-tool threat_level enforcement (missing/invalid/exempt)
 python scripts/selftest_categories.py   # Offline self-test: closed category vocabulary + fixture flag + title/tagline rules
