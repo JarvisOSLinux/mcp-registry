@@ -52,7 +52,7 @@
   "source": {
     "type": "git",
     "url": "https://github.com/JarvisOSLinux/mcp-registry.git",
-    "rev": "fdbe754c1da1efb0c5de63da404a0428ba558999",
+    "rev": "8d3223c6df66e4b5d1cefa147aa05c18ed7546d2",
     "path": "servers/weather"
   },
   "setupScript": "setup.sh",
@@ -70,7 +70,7 @@
     },
     {
       "name": "get_forecast",
-      "description": "Daily forecast out to 16 days: high and low temperature, precipitation total and probability, max wind, UV index, sunrise and sunset",
+      "description": "Daily forecast from today out to 16 days, each day with its date (today is the first, so tomorrow needs days of 2 or more): high and low temperature, precipitation total and probability, max wind, UV index, sunrise and sunset",
       "threat_level": "safe"
     },
     {
